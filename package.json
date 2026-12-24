@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test:person1": "node --experimental-strip-types --test src/lib/__tests__/person1.test.ts"
+    "test:person1": "node --experimental-strip-types --test src/lib/__tests__/person1.test.ts",
+    "test:advisor": "node --experimental-strip-types --test src/lib/advisor/__tests__/advisor.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",
