@@ -2,7 +2,7 @@ import { isPassingGrade } from "../rules.ts";
 import { findCatalogCourseByName, normalizeCourseCode } from "./normalize.ts";
 import type { Course, Grade, StudentCourseRecord, UnresolvedQuestion } from "../types.ts";
 
-export const GRADE_POINTS: Record<Exclude<Grade, "W" | "I" | "IN_PROGRESS">, number> = {
+export const GRADE_POINTS: Record<Exclude<Grade, "P" | "W" | "I" | "IN_PROGRESS">, number> = {
   A: 4.0,
   "A-": 3.7,
   "B+": 3.3,
@@ -17,7 +17,7 @@ export const GRADE_POINTS: Record<Exclude<Grade, "W" | "I" | "IN_PROGRESS">, num
 };
 
 export function isGpaCountableGrade(grade: Grade): boolean {
-  return grade !== "W" && grade !== "I" && grade !== "IN_PROGRESS";
+  return grade !== "P" && grade !== "W" && grade !== "I" && grade !== "IN_PROGRESS";
 }
 
 function getCanonicalCourseKey(rec: StudentCourseRecord, catalog: Course[]): string {
@@ -50,6 +50,7 @@ const GRADE_POINT_ORDER: Record<Grade, number> = {
   "D+": 1.3,
   D: 1.0,
   F: 0.0,
+  P: -1,
   W: -1,
   I: -1,
   IN_PROGRESS: -2,
@@ -189,7 +190,7 @@ export function calculateGpaAndCredits(
     }
 
     if (isGpaCountableGrade(rec.grade)) {
-      const pts = GRADE_POINTS[rec.grade as Exclude<Grade, "W" | "I" | "IN_PROGRESS">];
+      const pts = GRADE_POINTS[rec.grade as Exclude<Grade, "P" | "W" | "I" | "IN_PROGRESS">];
       qualityPoints += pts * credits;
       attemptedGpaCredits += credits;
     }
