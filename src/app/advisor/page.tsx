@@ -31,6 +31,7 @@ export default function AdvisorPage() {
     setError("");
     setSchedules([]);
     setScheduleSetId("");
+    setUnderstood(null);
     try {
       const res = await fetch("/api/advisor/schedule", {
         method: "POST",
@@ -43,9 +44,13 @@ export default function AdvisorPage() {
         return;
       }
       setUnderstood(data.understood);
-      setSchedules(data.schedules);
-      setScheduleSetId(data.schedule_set_id);
-      if (data.refusal) setError(`${data.refusal.message_en}\n${data.refusal.message_ar}`);
+      setSchedules(data.schedules ?? []);
+      setScheduleSetId(data.schedule_set_id ?? "");
+      if (data.refusal) {
+        setError(`${data.refusal.message_en}\n${data.refusal.message_ar}`);
+      } else if ((data.schedules ?? []).length === 0) {
+        setError("No valid schedule could be generated for these conditions.");
+      }
     } catch {
       setError("Unable to reach the advisor service.");
     } finally {
@@ -58,13 +63,26 @@ export default function AdvisorPage() {
       <div className={styles.page}>
         <header className={styles.header}>
           <div>
-            <div className={styles.eyebrow}>Journey 4 · Build my schedule</div>
-            <h1 className={styles.title}>Smart Schedule Builder</h1>
-            <p className={styles.subtitle}>Describe your needs in Arabic or English.</p>
+            <div className={styles.eyebrow}>Student Portal · Smart Schedule Builder</div>
+            <h1 className={styles.title}>Student Portal — Generate My Schedule</h1>
+            <p className={styles.subtitle}>
+              Describe your desired schedule naturally in Arabic or English. The system shows what it
+              understood — mandatory conditions vs optional preferences — then generates up to 3 valid
+              schedules from the real timetable and registration rules.
+            </p>
           </div>
         </header>
         <RequestBox value={prompt} onChange={setPrompt} onSubmit={submit} loading={loading} />
-        {error ? <div className={styles.errorBanner}>{error}</div> : null}
+        {error ? (
+          <div className={styles.errorBanner} id="schedule-error-banner">
+            <div>{error}</div>
+            {error.includes("/plan") ? (
+              <a href="/plan" style={{ display: "inline-block", marginTop: 8, fontWeight: 700 }}>
+                Open /plan · فتح صفحة الخطة الدراسية
+              </a>
+            ) : null}
+          </div>
+        ) : null}
         <UnderstoodCard understood={understood} />
         <TimetableGrid schedules={schedules} scheduleSetId={scheduleSetId} />
         <GuideQA />

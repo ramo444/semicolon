@@ -34,10 +34,10 @@ const MAX_AUDIT_RECORDS = 15;
 let inMemoryAuditLog: OutboundLLMPayloadRecord[] = [];
 
 const LABELED_NAME_REGEX =
-  /^\s*(?:student(?:\s+full)?\s+name|full\s+name|name|student|اسم\s+الطالب(?:\s*\/\s*ة)?|الاسم\s+الكامل|الاسم\s+الرباعي|الاسم|الطالب(?:\s*\/\s*ة)?)\s*[:=\-–—]\s*(.+)$/gim;
+  /^\s*(?:student(?:\s+full)?\s+name|full\s+name|name|student|اسم\s+الطالب(?:\s*\/\s*ة)?|الاسم\s+الكامل|الاسم\s+الرباعي|الاسم|الطالب(?:\s*\/\s*ة)?)\s*[:=\-–—]\s*(?!\s*\[REDACTED)(.+)$/gim;
 
 const LABELED_ID_REGEX =
-  /^\s*(?:student\s+(?:id|no|number)|university\s+(?:id|no|number)|academic\s+(?:id|no|number)|registration\s+(?:id|no|number)|reg\.?\s*no\.?|national\s+id|id\s*(?:no|number)?|رقم\s+الطالب|الرقم\s+الجامعي|الرقم\s+الاكاديمي|الرقم\s+الأكاديمي|الرقم\s+الوطني|رقم\s+التسجيل|الرقم)\s*[:=\-–—]\s*(.+)$/gim;
+  /^\s*(?:student\s+(?:id|no|number)|university\s+(?:id|no|number)|academic\s+(?:id|no|number)|registration\s+(?:id|no|number)|reg\.?\s*no\.?|national\s+id|id\s*(?:no|number)?|رقم\s+الطالب|الرقم\s+الجامعي|الرقم\s+الاكاديمي|الرقم\s+الأكاديمي|الرقم\s+الوطني|رقم\s+التسجيل|الرقم)\s*[:=\-–—]\s*(?!\s*\[REDACTED)(.+)$/gim;
 
 const LABELED_CONTACT_REGEX =
   /^\s*(?:email|e-mail|phone|mobile|tel|telephone|البريد(?:\s+الإلكتروني|\s+الالكتروني)?|الإيميل|الهاتف|رقم\s+الهاتف|الجوال)\s*[:=\-–—]\s*(.+)$/gim;
@@ -49,12 +49,33 @@ const STANDALONE_ID_REGEX = /(?<![A-Za-z0-9٠-٩۰-۹])([0-9٠-٩۰-۹]{7,12})(?
 
 // Inline labeled patterns (e.g. "Name: Ahmad Ali   ID: 202210456" on the same line)
 const INLINE_NAME_REGEX =
-  /(?:student(?:\s+full)?\s+name|full\s+name|name|اسم\s+الطالب|الاسم\s+الكامل|الاسم)\s*[:=\-–—]\s*([^|\t\n,;]+?(?=\s{2,}|\s+(?:id|student\s+id|university\s+id|الرقم|رقم|major|gpa|التخصص|المعدل)|$))/gi;
+  /(?:student(?:\s+full)?\s+name|full\s+name|name|اسم\s+الطالب|الاسم\s+الكامل|الاسم)\s*[:=\-–—]\s*([^|\t\n,;]+?(?=\s{2,}|[ \t]*(?:\r?\n|$)|\s+(?:id|student\s+id|university\s+id|الرقم|رقم|major|gpa|التخصص|المعدل)))/gi;
 
 const INLINE_ID_REGEX =
   /(?:student\s+(?:id|no|number)|university\s+(?:id|no|number)|academic\s+id|reg\.?\s*no\.?|id\s*(?:no|number)?|رقم\s+الطالب|الرقم\s+الجامعي|الرقم\s+الاكاديمي|الرقم\s+الأكاديمي|الرقم\s+الوطني)\s*[:=\-–—]\s*([0-9٠-٩۰-۹\-]{5,15})/gi;
 
 const PHONE_REGEX = /(?:\+?\d{1,3}[\s\-]?)?(?:07\d[\s\-]?\d{3}[\s\-]?\d{4}|\d{3}[\s\-]\d{3}[\s\-]\d{4})/g;
+
+// Grade tokens that identify the remainder of a course-plan row (English + Arabic grades)
+const COURSE_ROW_GRADE_RE =
+  /(?:^|\s)(?:A[+-]?|B[+-]?|C[+-]?|D[+-]?|F|P|W|I|IP|IN_PROGRESS|تدرس|[أاإبجدهرمغس][+-]?)(?=\s|$)/i;
+
+/**
+ * Distinguishes 9-10 digit catalog course codes at the start of a course-table row
+ * (e.g. "1910011100  مقدمة في البرمجة  3  B  2024-1") from standalone university /
+ * national IDs that must be redacted. The token must be the first non-space token on
+ * its line, and the rest of the line must contain a grade token.
+ */
+function isCourseRowCodeAt(text: string, offset: number, tokenLength: number): boolean {
+  if (tokenLength < 9 || tokenLength > 10) return false;
+  const lineStart = text.lastIndexOf("\n", offset - 1) + 1;
+  if (text.slice(lineStart, offset).trim().length > 0) return false;
+  let lineEnd = text.indexOf("\n", offset);
+  if (lineEnd === -1) lineEnd = text.length;
+  const rest = text.slice(offset + tokenLength, lineEnd).trim();
+  if (rest.length < 2) return false;
+  return COURSE_ROW_GRADE_RE.test(rest);
+}
 
 /**
  * Verifies that redacted text contains no obvious student name labels, university IDs, emails, or phones.
@@ -68,7 +89,25 @@ export function verifyNoPII(text: string): { clean: boolean; findings: string[] 
   }
   EMAIL_REGEX.lastIndex = 0;
 
-  if (/\b\d{7,12}\b/.test(normalized)) {
+  let hasUnprotectedLongId = false;
+  for (const line of normalized.split(/\r?\n/)) {
+    let scanLine = line;
+    // Leading numeric catalog course code in a course row is academic data, not PII.
+    const rowCode = /^(\s*)(\d{9,10})(?=\s+\S)/.exec(scanLine);
+    if (
+      rowCode &&
+      isCourseRowCodeAt(scanLine, rowCode[1].length, rowCode[2].length)
+    ) {
+      scanLine =
+        scanLine.slice(0, rowCode[1].length) +
+        scanLine.slice(rowCode[1].length + rowCode[2].length);
+    }
+    if (/\b\d{7,12}\b/.test(scanLine)) {
+      hasUnprotectedLongId = true;
+      break;
+    }
+  }
+  if (hasUnprotectedLongId) {
     // Allow placeholder like [REDACTED_ID] which has no digits
     findings.push("long_numeric_id_detected");
   }
@@ -150,16 +189,20 @@ export function redactPII(rawText: string): RedactionResult {
   }
   PHONE_REGEX.lastIndex = 0;
 
-  // 4. Redact standalone 7-to-12-digit university/national IDs (both ASCII & Arabic-Indic)
-  text = text.replace(STANDALONE_ID_REGEX, (match) => {
-    // Do not redact decimal numbers or already bracketed tokens
-    const ascii = normalizeDigits(match);
-    if (ascii.length >= 7 && ascii.length <= 12) {
-      idCount++;
-      return "[REDACTED_ID]";
+  // 4. Redact standalone 7-to-12-digit university/national IDs (both ASCII & Arabic-Indic).
+  //    Keep 9-10 digit catalog course codes that start a course-table row (they are not PII).
+  text = text.replace(
+    STANDALONE_ID_REGEX,
+    (match: string, _captured: string, offset: number, whole: string) => {
+      if (isCourseRowCodeAt(whole, offset, match.length)) return match;
+      const ascii = normalizeDigits(match);
+      if (ascii.length >= 7 && ascii.length <= 12) {
+        idCount++;
+        return "[REDACTED_ID]";
+      }
+      return match;
     }
-    return match;
-  });
+  );
 
   // 5. Inspect the top 5 header lines for unlabeled standalone student names (e.g. a name line right under the university title)
   const lines = text.split(/\r?\n/);

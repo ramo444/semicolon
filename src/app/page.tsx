@@ -102,7 +102,7 @@ export default function HomePage() {
             </div>
             <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>/plan — Study Plan & Eligibility</h2>
             <p style={{ margin: 0, fontSize: 14, color: "var(--text-secondary)" }}>
-              PDF/image upload with server-side PII stripping, ambiguous code/grade
+              PDF-only study-plan upload with server-side PII stripping, ambiguous code/grade
               confirmation questions, GPA verification, and “What can I take?” reasons.
             </p>
           </div>

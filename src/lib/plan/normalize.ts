@@ -354,7 +354,7 @@ export function looksLikeCourseCode(token: string): boolean {
   if (/^[A-Z]{2,6}\d{3,4}[A-Z]?$/.test(norm)) return true;
   // O/0 trap like CSO101, CS0101, MATHO101
   if (/^[A-Z]{2,6}[O0]\d{2,4}[A-Z]?$/.test(norm)) return true;
-  // Pure numeric 6-7 digit Jordanian university course code (e.g., 0901101, 1901101)
-  if (/^\d{6,7}$/.test(norm)) return true;
+  // Pure numeric Jordanian university course code (e.g., 0901101 or 10-digit 1910011100)
+  if (/^\d{6,10}$/.test(norm)) return true;
   return false;
 }

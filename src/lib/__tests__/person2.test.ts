@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
 import {
   detectCodeAmbiguity,
   findCatalogCourseByName,
@@ -213,6 +216,93 @@ test("Pure-TS PDF extractor reads FlateDecode stream cleanly", () => {
   assert.equal(parsed.plan.gpa, 3.0);
   assert.equal(parsed.plan.completed_credits, 3);
   assert.ok(!parsed.last_llm_payload.redacted_text_sent.includes("Hidden Person"));
+});
+
+const CHROMIUM_PDF_CREDITS: Array<[string, number]> = [
+  ["1910011100", 3],
+  ["1910011101", 1],
+  ["121601101", 3],
+  ["121602101", 3],
+  ["110101152", 3],
+  ["110108101", 3],
+  ["1910011110", 3],
+  ["1910011111", 1],
+  ["1910011123", 3],
+  ["110101102", 3],
+  ["110108103", 3],
+  ["1714041118", 3],
+  ["1910011250", 3],
+  ["151003260", 3],
+  ["1701081136", 3],
+  ["1714041117", 3],
+  ["1910011240", 3],
+  ["1910011351", 3],
+  ["1910011460", 3],
+];
+
+const CHROMIUM_PDF_CATALOG: Course[] = CHROMIUM_PDF_CREDITS.map(([code, credits]) => ({
+  code,
+  name_en: code,
+  credits,
+  difficulty: 2,
+  prereqs: [],
+  coreqs: [],
+  bucket: "core",
+}));
+
+test("Chromium/Skia Arabic PDF (per-glyph Td, Identity-H CMaps, RTL) parses end-to-end", () => {
+  const fixturePath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "fixtures",
+    "s1001-plan.pdf"
+  );
+  const pdfBuffer = fs.readFileSync(fixturePath);
+  const extracted = extractTextFromPdfBuffer(pdfBuffer);
+
+  // Logical Arabic (no presentation forms), correct columns, no one-glyph-per-line fragmentation
+  assert.ok(extracted.includes("مقدمة في البرمجة"));
+  assert.ok(extracted.includes("التفاضل والتكامل 1"));
+  assert.ok(extracted.includes("1910011100"));
+  assert.ok(!/[\uFE70-\uFEFF]/.test(extracted));
+
+  const parsed = parseStudyPlan({
+    studentId: "s1001",
+    catalog: CHROMIUM_PDF_CATALOG,
+    buffer: pdfBuffer,
+    fileName: "s1001-plan.pdf",
+    mimeType: "application/pdf",
+  });
+
+  assert.equal(parsed.metadata.extraction_method, "pdf_text");
+  assert.equal(parsed.metadata.printed_gpa, 2.87);
+  assert.equal(parsed.metadata.printed_completed_credits, 50);
+  assert.equal(parsed.metadata.required_credits, 132);
+
+  assert.equal(parsed.plan.confirmed, false);
+  assert.equal(parsed.plan.courses.length, 20);
+  assert.equal(parsed.plan.gpa, 2.87);
+  assert.equal(parsed.plan.completed_credits, 50);
+  assert.equal(parsed.plan.required_credits, 132);
+  assert.equal(parsed.plan.unresolved_questions.length, 0);
+
+  // Names that end with a digit must keep it; grades with +/- must survive
+  assert.ok(parsed.plan.courses.some((c) => c.code === "110108101" && c.name_raw === "التفاضل والتكامل 1" && c.grade === "C"));
+  assert.ok(parsed.plan.courses.some((c) => c.code === "1910011101" && c.grade === "A-" && c.term === "2024-1"));
+  assert.ok(parsed.plan.courses.some((c) => c.code === "1910011460" && c.name_raw === "ذكاء اصطناعي" && c.grade === "B" && c.term === "2026-1"));
+
+  // Article 12 repeat: F attempt superseded by later C attempt
+  const mathAttempts = parsed.plan.courses.filter((c) => c.code === "110101102");
+  assert.equal(mathAttempts.length, 2);
+  assert.ok(mathAttempts.some((c) => c.grade === "F" && c.counts_in_gpa === false && c.is_repeat === true));
+  assert.ok(mathAttempts.some((c) => c.grade === "C" && c.counts_in_gpa === true));
+
+  // PII firewall: student name + university ID never reach the outbound payload, course codes stay intact
+  assert.equal(parsed.pii_check_passed, true);
+  assert.ok(!parsed.last_llm_payload.redacted_text_sent.includes("سارة محمود"));
+  assert.ok(!parsed.last_llm_payload.redacted_text_sent.includes("2024-0457"));
+  assert.ok(parsed.last_llm_payload.redacted_text_sent.includes("1910011100"));
+  assert.ok(parsed.redactions.some((r) => r.type === "name" && r.count >= 1));
+  assert.ok(parsed.redactions.some((r) => r.type === "id" && r.count >= 1));
 });
 
 test("Eligibility report & What-If simulator cite guide verbatim and detect CONDITIONAL_ON_IN_PROGRESS", () => {

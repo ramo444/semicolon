@@ -3,6 +3,29 @@ import { assertOwnsStudent, AuthorizationError, getSession } from "@/lib/auth.ts
 import { getDataset, savePlan } from "@/lib/db.ts";
 import { parseStudyPlan, savePlanMeta } from "@/lib/plan/parser.ts";
 
+const PDF_MIME_TYPES = new Set([
+  "application/pdf",
+  "application/x-pdf",
+  "application/acrobat",
+  "applications/vnd.pdf",
+  "text/pdf",
+  "text/x-pdf",
+]);
+
+const PDF_ONLY_ERROR =
+  "Only PDF files are accepted. Please upload your study plan as a .pdf file. / يُقبل فقط ملفات PDF — يرجى رفع الخطة الدراسية بصيغة .pdf.";
+
+function isPdfUpload(file: File, buffer: Buffer): boolean {
+  const name = (file.name || "").trim().toLowerCase();
+  if (!name.endsWith(".pdf")) return false;
+  const mime = (file.type || "").toLowerCase().split(";")[0].trim();
+  const mimeAllowed =
+    mime === "" || mime === "application/octet-stream" || PDF_MIME_TYPES.has(mime);
+  if (!mimeAllowed) return false;
+  // Verify the real file signature (not just the extension / MIME header)
+  return buffer.subarray(0, 1024).toString("latin1").includes("%PDF-");
+}
+
 export async function POST(request: Request) {
   try {
     const session = getSession(request);
@@ -50,7 +73,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error:
-            "Please attach a PDF/image/text study plan under 'file' or provide 'raw_text'. / يرجى إرفاق ملف الخطة أو لصق النص.",
+            "Please attach a PDF study plan under 'file' or provide 'raw_text'. / يرجى إرفاق ملف الخطة الدراسية بصيغة PDF أو لصق النص.",
         },
         { status: 400 }
       );
@@ -64,8 +87,14 @@ export async function POST(request: Request) {
       );
     }
 
-    const dataset = getDataset();
     const buffer = file ? Buffer.from(await file.arrayBuffer()) : undefined;
+
+    // Study-plan uploads accept PDF files only (enforced server-side)
+    if (file && buffer && !isPdfUpload(file, buffer)) {
+      return NextResponse.json({ error: PDF_ONLY_ERROR }, { status: 400 });
+    }
+
+    const dataset = getDataset();
     const filename = file ? file.name : "pasted-plan.txt";
 
     const parsed = parseStudyPlan({

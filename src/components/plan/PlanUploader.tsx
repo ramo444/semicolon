@@ -42,6 +42,19 @@ export function PlanUploader({
 
   async function uploadFile(file: File) {
     setError(null);
+    // Only PDF study plans are accepted
+    const lower = file.name.toLowerCase();
+    const mime = (file.type || "").toLowerCase();
+    const looksLikePdf =
+      lower.endsWith(".pdf") &&
+      (mime === "" || mime === "application/pdf" || mime === "application/x-pdf" || mime === "application/octet-stream");
+    if (!looksLikePdf) {
+      setError(
+        "Only PDF files are accepted. Please choose a .pdf file. / يُقبل فقط ملفات PDF — يرجى اختيار ملف بصيغة .pdf."
+      );
+      if (inputRef.current) inputRef.current.value = "";
+      return;
+    }
     setUploading(true);
     try {
       const formData = new FormData();
@@ -105,8 +118,8 @@ export function PlanUploader({
             1. Upload Study Plan · رفع الخطة الدراسية
           </h2>
           <p className={styles.cardSubtitle}>
-            Supports <span className="mono">plans/</span> PDFs, Arabic dual-column{" "}
-            <span className="mono">report-sample/</span> (أ/ب/ج، تدرس، أرقام عربية), TXT/CSV/JSON, or image.
+            PDF only (.pdf) — supports <span className="mono">plans/</span>, Arabic dual-column{" "}
+            <span className="mono">report-sample/</span> (أ/ب/ج، تدرس، أرقام عربية), and Chromium-printed plans.
             Student name &amp; university ID are stripped before any AI call.
           </p>
         </div>
@@ -164,7 +177,7 @@ export function PlanUploader({
         <input
           ref={inputRef}
           type="file"
-          accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.csv,.md,.json"
+          accept=".pdf,application/pdf"
           style={{ display: "none" }}
           disabled={disabled || uploading}
           onChange={(e) => {
@@ -177,10 +190,10 @@ export function PlanUploader({
         <div className={styles.dropzoneTitle}>
           {uploading
             ? "Parsing & stripping PII… / جاري التحليل ومسح البيانات الشخصية…"
-            : "Drop study plan PDF/image here, or click to browse"}
+            : "Drop study plan PDF here, or click to browse · أسقط ملف PDF هنا أو انقر للاختيار"}
         </div>
         <p className={styles.dropzoneHint}>
-          Max 10MB · PDF, PNG, JPG, TXT, CSV, JSON · Never confirmed automatically until you review
+          Max 10MB · PDF only (.pdf) · Never confirmed automatically until you review
         </p>
       </div>
 

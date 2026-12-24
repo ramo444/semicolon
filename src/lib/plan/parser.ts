@@ -133,13 +133,13 @@ function decodePdfLiteralString(raw: string): string {
   return buf.toString("latin1");
 }
 
-function decodePdfHexString(hexRaw: string, cmap: Map<string, string>): string {
+function decodePdfHexString(hexRaw: string, cmap: Map<string, string> | undefined): string {
   const hex = hexRaw.replace(/\s+/g, "").toUpperCase();
   if (!hex) return "";
   const padded = hex.length % 2 === 1 ? `${hex}0` : hex;
 
-  // Apply ToUnicode CMap if populated (critical for Arabic/CID fonts)
-  if (cmap.size > 0) {
+  // Apply the active font's ToUnicode CMap if populated (critical for Arabic/CID fonts)
+  if (cmap && cmap.size > 0) {
     let out = "";
     let i = 0;
     let matchedAny = false;
@@ -216,170 +216,549 @@ function parseToUnicodeCmap(streamText: string, cmap: Map<string, string>): void
   }
 }
 
-function extractTextFromPdfStream(content: string, cmap: Map<string, string>): string {
-  const lines: string[] = [];
-  const btBlocks = content.match(/BT[\s\S]*?ET/g);
-  if (!btBlocks) return "";
+interface PdfObjectRecord {
+  dict: string;
+  /** Decoded stream contents as latin1 text (null for undecodable/binary streams). */
+  stream: string | null;
+}
 
-  for (const block of btBlocks) {
-    let currentLine = "";
-    const flushLine = () => {
-      const t = currentLine.replace(/\s+/g, " ").trim();
-      if (t) lines.push(t);
-      currentLine = "";
-    };
+interface PdfTextFragment {
+  /** Text-space x coordinate of the fragment start. */
+  x: number;
+  /** Normalized y coordinate: ascending = top-to-bottom on the page. */
+  yKey: number;
+  fontSize: number;
+  text: string;
+  order: number;
+}
 
-    // Tokenize literal strings, hex strings, TJ arrays, and positioning/text operators
-    let i = 0;
-    while (i < block.length) {
-      const ch = block[i];
+const PDF_WS = new Set([" ", "\t", "\r", "\n", "\f", "\0"]);
+const PDF_DELIM = new Set(["(", ")", "<", ">", "[", "]", "{", "}", "/", "%"]);
+const PDF_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)/;
 
-      if (ch === "(") {
-        let depth = 1;
-        let j = i + 1;
-        let lit = "";
-        while (j < block.length && depth > 0) {
-          const c = block[j];
-          if (c === "\\" && j + 1 < block.length) {
-            lit += c + block[j + 1];
-            j += 2;
-            continue;
+function trimTrailingEol(buf: Buffer): Buffer {
+  let end = buf.length;
+  if (end > 0 && buf[end - 1] === 0x0a) end--;
+  if (end > 0 && buf[end - 1] === 0x0d) end--;
+  return buf.subarray(0, end);
+}
+
+function parsePdfObjects(buffer: Buffer): Map<number, PdfObjectRecord> {
+  const rawLatin = buffer.toString("latin1");
+  const objects = new Map<number, PdfObjectRecord>();
+  const objRe = /(\d+)\s+(\d+)\s+obj\b/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = objRe.exec(rawLatin)) !== null) {
+    const objNum = Number(match[1]);
+    const bodyStart = match.index + match[0].length;
+    const endIdx = rawLatin.indexOf("endobj", bodyStart);
+    if (endIdx === -1) break;
+    const body = rawLatin.slice(bodyStart, endIdx);
+    objRe.lastIndex = endIdx + "endobj".length;
+
+    const streamMatch = /\bstream(\r\n|\n|\r)/.exec(body);
+    if (!streamMatch) {
+      objects.set(objNum, { dict: body, stream: null });
+      continue;
+    }
+
+    const dict = body.slice(0, streamMatch.index);
+    const dataStart = streamMatch.index + streamMatch[0].length;
+    const endStreamIdx = body.lastIndexOf("endstream");
+    if (endStreamIdx === -1 || endStreamIdx < dataStart) {
+      objects.set(objNum, { dict, stream: null });
+      continue;
+    }
+
+    const dataBuf = Buffer.from(body.slice(dataStart, endStreamIdx), "latin1");
+    let streamText: string | null = null;
+    if (/\/FlateDecode\b/i.test(dict)) {
+      for (const candidate of [dataBuf, trimTrailingEol(dataBuf)]) {
+        try {
+          streamText = zlib.inflateSync(candidate).toString("latin1");
+          break;
+        } catch {
+          // try raw deflate / trimmed payload next
+        }
+        try {
+          streamText = zlib.inflateRawSync(candidate).toString("latin1");
+          break;
+        } catch {
+          // skip undecodable compressed stream (e.g. embedded image)
+        }
+      }
+    } else {
+      streamText = trimTrailingEol(dataBuf).toString("latin1");
+    }
+    objects.set(objNum, { dict, stream: streamText });
+  }
+
+  return objects;
+}
+
+/**
+ * Builds a per-font-resource ToUnicode lookup. PDFs with several subset fonts
+ * (e.g. bold + regular Arabic) reuse the same glyph IDs for different characters,
+ * so a single merged CMap corrupts text — each /Font resource needs its own CMap.
+ */
+function buildFontCmapLookup(objects: Map<number, PdfObjectRecord>): {
+  byFontName: Map<string, Map<string, string>>;
+  fallback: Map<string, string>;
+} {
+  const cmapByStreamObj = new Map<number, Map<string, string>>();
+  const fallback = new Map<string, string>();
+
+  for (const [objNum, rec] of objects) {
+    if (rec.stream && (rec.stream.includes("beginbfchar") || rec.stream.includes("beginbfrange"))) {
+      const cmap = new Map<string, string>();
+      parseToUnicodeCmap(rec.stream, cmap);
+      if (cmap.size > 0) {
+        cmapByStreamObj.set(objNum, cmap);
+        for (const [key, value] of cmap) fallback.set(key, value);
+      }
+    }
+  }
+
+  const fontObjToCmap = new Map<number, Map<string, string>>();
+  for (const [objNum, rec] of objects) {
+    const ref = /\/ToUnicode\s+(\d+)\s+\d+\s+R/.exec(rec.dict);
+    if (!ref) continue;
+    const cmap = cmapByStreamObj.get(Number(ref[1]));
+    if (cmap) fontObjToCmap.set(objNum, cmap);
+  }
+
+  const byFontName = new Map<string, Map<string, string>>();
+  const mapFontDict = (dictText: string) => {
+    for (const pair of dictText.matchAll(/\/([A-Za-z0-9_.+#-]+)\s+(\d+)\s+\d+\s+R/g)) {
+      const cmap = fontObjToCmap.get(Number(pair[2]));
+      if (cmap) byFontName.set(pair[1], cmap);
+    }
+  };
+
+  for (const rec of objects.values()) {
+    const inlineFontDict = /\/Font\s*<<([\s\S]*?)>>/.exec(rec.dict);
+    if (inlineFontDict) mapFontDict(inlineFontDict[1]);
+    const indirectFontDict = /\/Font\s+(\d+)\s+\d+\s+R/.exec(rec.dict);
+    if (indirectFontDict) {
+      const target = objects.get(Number(indirectFontDict[1]));
+      if (target) mapFontDict(target.dict);
+    }
+  }
+
+  return { byFontName, fallback };
+}
+
+type PdfOperand =
+  | { kind: "num"; value: number }
+  | { kind: "name"; value: string }
+  | { kind: "str"; value: string }
+  | { kind: "hex"; value: string }
+  | { kind: "dict" }
+  | { kind: "array"; items: PdfOperand[] };
+
+/**
+ * Walks a PDF content stream, tracking text matrices (Tm, Td, TD, T*, Tf) and emitting
+ * one positioned fragment per text-showing operator (Tj, TJ, quote operators).
+ * Running text is NOT split on every Td: Chromium/Skia places each glyph with
+ * "dx 0 Td", so lines are reconstructed later from fragment coordinates.
+ */
+function extractFragmentsFromContent(
+  content: string,
+  resolveCmap: (fontName: string) => Map<string, string> | undefined,
+  fragments: PdfTextFragment[],
+  orderRef: { value: number }
+): void {
+  let tm = [1, 0, 0, 1, 0, 0];
+  let tlm = [1, 0, 0, 1, 0, 0];
+  let fontSize = 12;
+  let fontName = "";
+  let leading = 0;
+
+  const operands: PdfOperand[] = [];
+  const arrayStack: PdfOperand[][] = [];
+
+  const pushOperand = (op: PdfOperand) => {
+    if (arrayStack.length > 0) arrayStack[arrayStack.length - 1].push(op);
+    else operands.push(op);
+  };
+
+  const decodeStringOperand = (op: PdfOperand | undefined): string => {
+    if (!op) return "";
+    if (op.kind === "str") return op.value;
+    if (op.kind === "hex") return decodePdfHexString(op.value, resolveCmap(fontName));
+    return "";
+  };
+
+  const addFragment = (text: string) => {
+    if (!text) return;
+    const y = tm[5];
+    // Some producers use a flipped text matrix (d < 0) so text-space y grows downward.
+    const yKey = tm[3] < 0 ? y : -y;
+    fragments.push({
+      x: tm[4],
+      yKey,
+      fontSize: Math.abs(fontSize) || 12,
+      text,
+      order: orderRef.value++,
+    });
+  };
+
+  const moveText = (tx: number, ty: number) => {
+    tlm = [
+      tlm[0],
+      tlm[1],
+      tlm[2],
+      tlm[3],
+      tlm[4] + tx * tlm[0] + ty * tlm[2],
+      tlm[5] + tx * tlm[1] + ty * tlm[3],
+    ];
+    tm = [...tlm];
+  };
+
+  const numAt = (op: PdfOperand | undefined): number =>
+    op && op.kind === "num" ? op.value : 0;
+
+  const processOperator = (op: string) => {
+    switch (op) {
+      case "BT":
+        tm = [1, 0, 0, 1, 0, 0];
+        tlm = [1, 0, 0, 1, 0, 0];
+        break;
+      case "Tf": {
+        const nameOp = operands[operands.length - 2];
+        if (nameOp && nameOp.kind === "name") fontName = nameOp.value;
+        const size = numAt(operands[operands.length - 1]);
+        if (size !== 0) fontSize = size;
+        break;
+      }
+      case "Tm":
+        if (operands.length >= 6) {
+          const last6 = operands.slice(-6);
+          if (last6.every((o) => o.kind === "num")) {
+            tm = last6.map((o) => (o as { kind: "num"; value: number }).value);
+            tlm = [...tm];
           }
-          if (c === "(") depth++;
-          else if (c === ")") {
-            depth--;
-            if (depth === 0) break;
+        }
+        break;
+      case "Td":
+        moveText(numAt(operands[0]), numAt(operands[1]));
+        break;
+      case "TD":
+        leading = -numAt(operands[1]);
+        moveText(numAt(operands[0]), numAt(operands[1]));
+        break;
+      case "T*":
+        moveText(0, -leading);
+        break;
+      case "TL":
+        leading = numAt(operands[0]);
+        break;
+      case "Tj":
+        addFragment(decodeStringOperand(operands[operands.length - 1]));
+        break;
+      case "TJ": {
+        const arr = operands[operands.length - 1];
+        if (arr && arr.kind === "array") {
+          let combined = "";
+          for (const item of arr.items) {
+            if (item.kind === "num") {
+              if (item.value <= -120 && combined && !combined.endsWith(" ")) combined += " ";
+            } else if (item.kind === "str" || item.kind === "hex") {
+              combined += decodeStringOperand(item);
+            }
+          }
+          addFragment(combined);
+        }
+        break;
+      }
+      case "'":
+      case '"':
+        moveText(0, -leading);
+        addFragment(decodeStringOperand(operands[operands.length - 1]));
+        break;
+      default:
+        break;
+    }
+    operands.length = 0;
+  };
+
+  let i = 0;
+  const n = content.length;
+  while (i < n) {
+    const ch = content[i];
+    if (PDF_WS.has(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "%") {
+      while (i < n && content[i] !== "\n" && content[i] !== "\r") i++;
+      continue;
+    }
+    if (ch === "/") {
+      let j = i + 1;
+      while (j < n && !PDF_WS.has(content[j]) && !PDF_DELIM.has(content[j])) j++;
+      pushOperand({ kind: "name", value: content.slice(i + 1, j) });
+      i = j;
+      continue;
+    }
+    if (ch === "(") {
+      let depth = 1;
+      let j = i + 1;
+      let lit = "";
+      while (j < n && depth > 0) {
+        const c = content[j];
+        if (c === "\\" && j + 1 < n) {
+          lit += c + content[j + 1];
+          j += 2;
+          continue;
+        }
+        if (c === "(") {
+          depth++;
+          lit += c;
+          j++;
+          continue;
+        }
+        if (c === ")") {
+          depth--;
+          if (depth === 0) {
+            j++;
+            break;
           }
           lit += c;
           j++;
-        }
-        const decoded = decodePdfLiteralString(lit);
-        currentLine += decoded;
-        i = j + 1;
-        continue;
-      }
-
-      if (ch === "<" && block[i + 1] !== "<") {
-        const end = block.indexOf(">", i + 1);
-        if (end !== -1) {
-          const decoded = decodePdfHexString(block.slice(i + 1, end), cmap);
-          currentLine += decoded;
-          i = end + 1;
           continue;
         }
+        lit += c;
+        j++;
       }
-
-      // Detect line break operators: T*, Td, TD, Tm
-      if (ch === "T" && block[i + 1] === "*") {
-        flushLine();
-        i += 2;
-        continue;
-      }
-      if ((ch === "T" && (block[i + 1] === "d" || block[i + 1] === "D" || block[i + 1] === "m"))) {
-        // Check preceded by whitespace/number and followed by whitespace/newline
-        const after = block[i + 2];
-        if (!after || /[\s\r\n]/.test(after)) {
-          flushLine();
-          i += 2;
-          continue;
+      pushOperand({ kind: "str", value: decodePdfLiteralString(lit) });
+      i = j;
+      continue;
+    }
+    if (ch === "<") {
+      if (content[i + 1] === "<") {
+        // Skip inline dictionaries (e.g. BDC property lists containing /ActualText).
+        let depth = 1;
+        let j = i + 2;
+        while (j < n && depth > 0) {
+          if (content[j] === "<" && content[j + 1] === "<") {
+            depth++;
+            j += 2;
+          } else if (content[j] === ">" && content[j + 1] === ">") {
+            depth--;
+            j += 2;
+          } else if (content[j] === "(") {
+            let p = 1;
+            let k = j + 1;
+            while (k < n && p > 0) {
+              if (content[k] === "\\" && k + 1 < n) {
+                k += 2;
+                continue;
+              }
+              if (content[k] === "(") p++;
+              else if (content[k] === ")") p--;
+              k++;
+            }
+            j = k;
+          } else if (content[j] === "<" && content[j + 1] !== "<") {
+            const end = content.indexOf(">", j + 1);
+            j = end === -1 ? n : end + 1;
+          } else {
+            j++;
+          }
         }
-      }
-
-      // Small word spacing on negative kerning inside TJ arrays
-      if (ch === "-" && /\d/.test(block[i + 1] ?? "")) {
-        let j = i + 1;
-        while (j < block.length && /[\d.]/.test(block[j])) j++;
-        const kern = Number(block.slice(i, j));
-        if (kern <= -120 && !currentLine.endsWith(" ")) {
-          currentLine += " ";
-        }
+        pushOperand({ kind: "dict" });
         i = j;
         continue;
       }
-
-      i++;
+      const end = content.indexOf(">", i + 1);
+      if (end === -1) break;
+      pushOperand({ kind: "hex", value: content.slice(i + 1, end) });
+      i = end + 1;
+      continue;
     }
-    flushLine();
-  }
+    if (ch === "[") {
+      arrayStack.push([]);
+      i++;
+      continue;
+    }
+    if (ch === "]") {
+      const arr = arrayStack.pop() ?? [];
+      pushOperand({ kind: "array", items: arr });
+      i++;
+      continue;
+    }
+    if (ch === "{" || ch === "}") {
+      if (ch === "{") pushOperand({ kind: "dict" });
+      i++;
+      continue;
+    }
+    if (ch === ")" || ch === ">") {
+      i++;
+      continue;
+    }
+    if (ch === "+" || ch === "-" || ch === "." || (ch >= "0" && ch <= "9")) {
+      const m = PDF_NUMBER_RE.exec(content.slice(i));
+      if (m) {
+        pushOperand({ kind: "num", value: Number(m[0]) });
+        i += m[0].length;
+        continue;
+      }
+      i++;
+      continue;
+    }
 
-  return lines.join("\n");
+    let j = i;
+    while (j < n && !PDF_WS.has(content[j]) && !PDF_DELIM.has(content[j])) j++;
+    const word = content.slice(i, j);
+    i = j > i ? j : i + 1;
+    if (!word) continue;
+    if (word === "true" || word === "false" || word === "null") {
+      pushOperand({ kind: "num", value: 0 });
+      continue;
+    }
+    if (word === "BI") {
+      // Inline image: skip binary payload up to EI
+      const ei = content.indexOf("EI", i);
+      i = ei === -1 ? n : ei + 2;
+      operands.length = 0;
+      continue;
+    }
+    processOperator(word);
+  }
+}
+
+const MIRROR_CHAR: Record<string, string> = {
+  "(": ")",
+  ")": "(",
+  "[": "]",
+  "]": "[",
+  "{": "}",
+  "}": "{",
+  "«": "»",
+  "»": "«",
+  "<": ">",
+  ">": "<",
+};
+
+// Hebrew, Arabic, Syriac, Thaana, NKo, Arabic Extended-A, Arabic presentation forms
+const RTL_CHAR_RE =
+  /[\u0590-\u05FF\u0600-\u06FF\u0700-\u074F\u0750-\u077F\u0780-\u07BF\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+// Latin letters / digits with internal separators (dates, decimals, codes)
+const LTR_RUN_RE = /[A-Za-z0-9]+(?:[.\-\/:,+][A-Za-z0-9]+)*/g;
+
+/**
+ * Converts one visually-ordered cell (as painted left-to-right by the PDF engine)
+ * into logical reading order. RTL cells are reversed character-by-character, while
+ * embedded LTR runs (numbers, dates, Latin codes) keep their left-to-right order,
+ * and mirrored brackets are restored. Presentation forms are normalized via NFKC.
+ */
+function cellVisualToLogical(text: string): string {
+  if (!text) return "";
+  if (!RTL_CHAR_RE.test(text)) return text.normalize("NFKC");
+  const reversed = [...text].reverse().join("");
+  const restored = reversed.replace(LTR_RUN_RE, (run) => [...run].reverse().join(""));
+  const mirrored = restored.replace(/[()[\]{}<>«»]/g, (c) => MIRROR_CHAR[c] ?? c);
+  return mirrored.normalize("NFKC");
+}
+
+/**
+ * Reassembles one visual line from positioned fragments: sorts left-to-right,
+ * detects table-cell boundaries from wide horizontal gaps, converts each cell to
+ * logical order, and joins cells in visual column order.
+ */
+function assembleLineFromFragments(items: PdfTextFragment[]): string {
+  const sorted = [...items].sort((a, b) => a.x - b.x || a.order - b.order);
+  const cells: string[] = [];
+  let current = "";
+  let prevEnd = -Infinity;
+  let prevSize = sorted[0]?.fontSize || 12;
+
+  for (const item of sorted) {
+    const size = item.fontSize || 12;
+    const len = Math.max(1, [...item.text].length);
+    // Rough advance estimate is sufficient to distinguish column gaps from glyph spacing.
+    const estWidth = len * size * 0.5;
+    const gap = item.x - prevEnd;
+    const splitThreshold = Math.max(1.8 * Math.max(size, prevSize), 10);
+    if (current && gap > splitThreshold) {
+      cells.push(current);
+      current = "";
+    }
+    current += item.text;
+    prevEnd = item.x + estWidth;
+    prevSize = size;
+  }
+  if (current) cells.push(current);
+  // Keep TWO spaces between table cells: the PII firewall uses "  " as the
+  // column boundary when redacting inline "label: value" pairs (name, ID, ...).
+  return cells
+    .map((c) => cellVisualToLogical(c).replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean)
+    .join("  ");
+}
+
+function fragmentsToLines(fragments: PdfTextFragment[]): string[] {
+  if (fragments.length === 0) return [];
+  const sorted = [...fragments].sort(
+    (a, b) => a.yKey - b.yKey || a.x - b.x || a.order - b.order
+  );
+  const groups: { y: number; size: number; items: PdfTextFragment[] }[] = [];
+  for (const f of sorted) {
+    const last = groups[groups.length - 1];
+    const tol = Math.max(2, Math.max(f.fontSize, last?.size ?? 0) * 0.45);
+    if (last && Math.abs(f.yKey - last.y) <= tol) {
+      last.items.push(f);
+    } else {
+      groups.push({ y: f.yKey, size: f.fontSize, items: [f] });
+    }
+  }
+  return groups
+    .map((g) => assembleLineFromFragments(g.items))
+    .filter((line) => line.trim().length > 0);
 }
 
 /**
  * Extracts text from a PDF buffer using pure Node.js (zero native dependencies).
- * Handles uncompressed streams, FlateDecode streams, and ToUnicode CMaps.
+ * Handles uncompressed streams, FlateDecode streams, per-font ToUnicode CMaps,
+ * Identity-H/CID hex strings, positioned glyph runs (Chromium/Skia print-to-PDF),
+ * and RTL/Arabic visual-order reconstruction.
  */
 export function extractTextFromPdfBuffer(buffer: Buffer): string {
-  const rawLatin = buffer.toString("latin1");
-  const streams: string[] = [];
+  const objects = parsePdfObjects(buffer);
+  const { byFontName, fallback } = buildFontCmapLookup(objects);
+  const resolveCmap = (fontName: string): Map<string, string> | undefined =>
+    byFontName.get(fontName) ?? (fallback.size > 0 ? fallback : undefined);
 
-  let searchFrom = 0;
-  while (searchFrom < rawLatin.length) {
-    const startIdx = rawLatin.indexOf("stream", searchFrom);
-    if (startIdx === -1) break;
+  const fragments: PdfTextFragment[] = [];
+  const orderRef = { value: 0 };
+  let contentStreams = 0;
 
-    let dataStart = startIdx + 6;
-    if (rawLatin[dataStart] === "\r" && rawLatin[dataStart + 1] === "\n") dataStart += 2;
-    else if (rawLatin[dataStart] === "\n" || rawLatin[dataStart] === "\r") dataStart += 1;
-    else {
-      searchFrom = startIdx + 6;
+  for (const rec of objects.values()) {
+    const s = rec.stream;
+    if (!s) continue;
+    // Skip ToUnicode CMaps and embedded font programs
+    if (s.includes("beginbfchar") || s.includes("beginbfrange")) continue;
+    if (rec.dict.includes("/Length1") || /\/Subtype\s*\/(?:Type1C|CIDFontType0C)/.test(rec.dict)) {
       continue;
     }
-
-    const endIdx = rawLatin.indexOf("endstream", dataStart);
-    if (endIdx === -1) break;
-
-    let dataEnd = endIdx;
-    while (dataEnd > dataStart && (rawLatin[dataEnd - 1] === "\n" || rawLatin[dataEnd - 1] === "\r")) {
-      dataEnd--;
-    }
-
-    const streamBuf = buffer.subarray(dataStart, dataEnd);
-    const dictSlice = rawLatin.slice(Math.max(0, startIdx - 400), startIdx);
-    const isFlate = /\/FlateDecode/i.test(dictSlice);
-
-    if (isFlate) {
-      try {
-        streams.push(zlib.inflateSync(streamBuf).toString("latin1"));
-      } catch {
-        try {
-          streams.push(zlib.inflateRawSync(streamBuf).toString("latin1"));
-        } catch {
-          // Skip undecodable compressed stream (e.g. embedded image)
-        }
-      }
-    } else {
-      streams.push(streamBuf.toString("latin1"));
-    }
-
-    searchFrom = endIdx + 9;
-  }
-
-  // First pass: collect ToUnicode CMaps across all streams
-  const cmap = new Map<string, string>();
-  for (const s of streams) {
-    parseToUnicodeCmap(s, cmap);
-  }
-
-  // Second pass: extract text blocks from all streams
-  const extractedChunks: string[] = [];
-  for (const s of streams) {
-    if (s.includes("BT") && s.includes("ET")) {
-      const txt = extractTextFromPdfStream(s, cmap);
-      if (txt.trim()) extractedChunks.push(txt);
+    if (s.includes("BT") && s.includes("ET") && /Tj|TJ|Td|Tm/.test(s)) {
+      contentStreams++;
+      extractFragmentsFromContent(s, resolveCmap, fragments, orderRef);
     }
   }
 
-  if (extractedChunks.length > 0) {
-    return extractedChunks.join("\n");
+  if (contentStreams === 0 || fragments.length === 0) {
+    // Fallback for ultra-simple PDFs without proper object/stream structure
+    const rawLatin = buffer.toString("latin1");
+    if (rawLatin.includes("BT") && rawLatin.includes("ET")) {
+      extractFragmentsFromContent(rawLatin, resolveCmap, fragments, orderRef);
+    }
   }
 
-  // Fallback for ultra-simple PDFs without stream markers
-  if (rawLatin.includes("BT") && rawLatin.includes("ET")) {
-    return extractTextFromPdfStream(rawLatin, cmap);
-  }
-
-  return "";
+  if (fragments.length === 0) return "";
+  return fragmentsToLines(fragments).join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +796,7 @@ function extractPrintedMetadata(text: string): Omit<ParsedPlanMetadata, "detecte
 
   // Match "110 من أصل 132" / "110 / 132" / "110 of 132"
   const ratioPatterns = [
-    /(?:completed\s+credits?|earned\s+(?:credits?|hours?)|credits?\s+completed|الساعات\s+المنجز[ةه]|الساعات\s+المكتمل[ةه]|الساعات\s+المقطوع[ةه]|الساعات\s+الناجح[ةه]|المنجز[ةه])\s*[:=\-–—]?\s*(\d{1,3})\s*(?:\/|of|from|من\s+أصل|من\s+اصل|من)\s*(\d{2,3})/i,
+    /(?:completed\s+credits?|earned\s+(?:credits?|hours?)|credits?\s+completed|الساعات\s+(?:المعتمدة\s+)?المنجز[ةه](?:\s+المعتمدة)?|الساعات\s+المكتمل[ةه]|الساعات\s+المقطوع[ةه]|الساعات\s+الناجح[ةه]|المنجز[ةه])\s*[:=\-–—]?\s*(\d{1,3})\s*(?:\/|of|from|من\s+أصل|من\s+اصل|من)\s*(\d{2,3})/i,
     /(\d{1,3})\s*(?:ساعة|ساعات|credits?|ch)?\s*(?:من\s+أصل|من\s+اصل|out\s+of)\s*(\d{2,3})/i,
   ];
   for (const rx of ratioPatterns) {
@@ -431,7 +810,7 @@ function extractPrintedMetadata(text: string): Omit<ParsedPlanMetadata, "detecte
 
   if (printedCompleted === null) {
     const singlePatterns = [
-      /(?:completed\s+credits?|earned\s+(?:credits?|hours?)|total\s+earned|credits?\s+completed|الساعات\s+المنجز[ةه]|الساعات\s+المكتمل[ةه]|الساعات\s+المقطوع[ةه]|مجموع\s+الساعات\s+المنجز[ةه])\s*[:=\-–—]?\s*(\d{1,3})\b/i,
+      /(?:completed\s+credits?|earned\s+(?:credits?|hours?)|total\s+earned|credits?\s+completed|الساعات\s+(?:المعتمدة\s+)?المنجز[ةه](?:\s+المعتمدة)?|الساعات\s+المكتمل[ةه]|الساعات\s+المقطوع[ةه]|مجموع\s+الساعات\s+المنجز[ةه])\s*[:=\-–—]?\s*(\d{1,3})\b/i,
     ];
     for (const rx of singlePatterns) {
       const m = norm.match(rx);
@@ -470,10 +849,11 @@ interface RawExtractedRow {
   line: string;
 }
 
-const TERM_REGEX = /\b(20\d{2}\s*[\/\-]\s*20\d{2}|(?:Fall|Spring|Summer|First|Second|الفصل\s+الأول|الفصل\s+الثاني|الصيفي)\s*20\d{2}|20\d{2}[123])\b/i;
+// Supports "2024/2025", "Fall 2024", "20241" and year-semester terms like "2024-1" / "2026-2"
+const TERM_REGEX = /\b(20\d{2}\s*[-–]\s*[1-4](?!\d)|20\d{2}\s*[\/\-]\s*20\d{2}|(?:Fall|Spring|Summer|First|Second|الفصل\s+الأول|الفصل\s+الثاني|الصيفي)\s*20\d{2}|20\d{2}[123])\b/i;
 
-// Matches course code tokens (alphanumeric like CS101 / CSO101 / CIS-210 OR 6-7 digit numeric code like 0901101)
-const COURSE_CODE_SCAN_REGEX = /(?<![A-Za-z0-9])([A-Za-z]{2,6}[\s\-]?[O0]?\d{2,4}[A-Za-z]?|\d{6,7})(?![A-Za-z0-9])/g;
+// Matches course code tokens (alphanumeric like CS101 / CSO101 / CIS-210 OR numeric codes: 6-10 digits, e.g. 0901101 or 1910011100)
+const COURSE_CODE_SCAN_REGEX = /(?<![A-Za-z0-9])([A-Za-z]{2,6}[\s\-]?[O0]?\d{2,4}[A-Za-z]?|\d{6,10})(?![A-Za-z0-9])/g;
 
 function extractGradeFromSegment(segment: string): string {
   const cleaned = normalizeDigits(segment)
@@ -538,17 +918,22 @@ function extractNameFromSegment(segment: string): string | undefined {
     .replace(/\s+/g, " ")
     .trim();
 
-  // Remove trailing grade / credit / unclear tokens
+  // Remove trailing grade / unclear tokens and at most ONE numeric credit-hours token.
+  // Popping every trailing number would strip digits that belong to the course name
+  // (e.g. "التفاضل والتكامل 1", "فيزياء عامة 1").
   const parts = cleaned.split(" ").filter(Boolean);
+  let poppedCredits = false;
   while (parts.length > 0) {
     const last = parts[parts.length - 1];
     if (
-      /^\d+(?:\.\d+)?$/.test(last) ||
       /^[?*#—–\-]+$/.test(last) ||
       /^[A-DFWI][+\-]?$/i.test(last) ||
       /^[أاإبجدهرمغس][+\-]?$/.test(last)
     ) {
       parts.pop();
+    } else if (!poppedCredits && /^\d+(?:\.\d+)?$/.test(last)) {
+      parts.pop();
+      poppedCredits = true;
     } else {
       break;
     }
@@ -840,6 +1225,23 @@ export function parseStudyPlan(input: ParseStudyPlanInput): ParsedPlanResult {
         "Automatic text extraction was unavailable for this image/scanned PDF. Please add your courses manually or paste the text before confirming.",
       options: ["Added courses manually", "Uploaded text version instead"],
     });
+  } else if (rawRows.length === 0 && extractedText.trim().length > 0) {
+    // Text was extracted but no course rows could be recognized — never fail silently with 0 courses.
+    unresolvedQuestions.push({
+      id: "manual_transcription_needed",
+      field: "courses",
+      question_ar:
+        "تم قراءة نص من الملف لكن لم يتم التعرف على جدول المواد تلقائياً. يرجى إضافة المواد وعلاماتها يدوياً في الجدول أدناه أو لصق نص الخطة قبل التأكيد.",
+      question_en:
+        "Text was read from the uploaded file, but no course rows could be recognized automatically. Please add your courses manually in the table below or paste the plan text before confirming.",
+      options: ["Added courses manually", "Uploaded text version instead"],
+    });
+    notesAr.push(
+      "تم استخراج نص من الملف لكن تعذّر التعرف على صفوف المواد تلقائياً — لم يتم تخمين أي بيانات."
+    );
+    notesEn.push(
+      "Text was extracted from the file but no course rows were recognized automatically — no data was guessed."
+    );
   }
 
   rawRows.forEach((row, idx) => {

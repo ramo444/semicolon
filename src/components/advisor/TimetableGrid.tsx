@@ -14,13 +14,18 @@ function fmt(min: number): string {
 export function TimetableGrid({ schedules, scheduleSetId }: { schedules: GeneratedSchedule[]; scheduleSetId: string }) {
   const [active, setActive] = useState(0);
   if (!schedules.length) return null;
-  const schedule = schedules[active];
+  const currentIndex = Math.min(active, schedules.length - 1);
+  const schedule = schedules[currentIndex];
   return (
     <section className={styles.card}>
       <div className={styles.scheduleHeader}>
         <div className={styles.scheduleTabs}>
           {schedules.map((item, index) => (
-            <button key={item.id} className={index === active ? styles.activeTab : ""} onClick={() => setActive(index)}>
+            <button
+              key={item.id}
+              className={index === currentIndex ? styles.activeTab : ""}
+              onClick={() => setActive(index)}
+            >
               Option {index + 1} · {item.total_credits} credits
             </button>
           ))}
@@ -39,10 +44,24 @@ export function TimetableGrid({ schedules, scheduleSetId }: { schedules: Generat
       {schedule.union_review_required ? (
         <div className={styles.warningBanner}>Union Advisor Review is required for this overload request.</div>
       ) : null}
+      {schedule.satisfied_prefs.length ? (
+        <div className={styles.satisfiedList}>
+          <strong>Satisfied preferences · تفضيلات محققة</strong>
+          <ul>
+            {schedule.satisfied_prefs.map((pref) => (
+              <li key={pref}>{pref}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {schedule.relaxed_prefs.length ? (
         <div className={styles.relaxedList}>
+          <strong>Unmet preferences — why · تفضيلات لم تتحقق ولماذا</strong>
           {schedule.relaxed_prefs.map((item) => (
-            <div key={item.pref}><strong>{item.pref}:</strong> {item.reason_en}</div>
+            <div key={item.pref} className={styles.prefItem}>
+              <div><strong>{item.pref}:</strong> {item.reason_en}</div>
+              <div dir="rtl">{item.reason_ar}</div>
+            </div>
           ))}
         </div>
       ) : null}

@@ -5,6 +5,8 @@
 .subtitle { margin:0; color:var(--text-secondary); }
 .requestCard,.card { background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:var(--radius-lg); padding:20px; box-shadow:var(--shadow-sm); }
 .sectionHeading { display:flex; align-items:center; gap:8px; font-weight:700; margin-bottom:12px; }
+.requestHint { margin:-6px 0 12px; color:var(--text-secondary); font-size:13px; line-height:1.55; }
+.prefNote { margin:10px 0 0; color:var(--text-secondary); font-size:12.5px; line-height:1.5; }
 .requestTextarea { width:100%; min-height:110px; resize:vertical; border:1px solid var(--border-strong); border-radius:var(--radius-md); padding:14px; background:#fff; }
 .examples { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
 .examples button,.copyButton,.secondaryButton,.scheduleTabs button { border:1px solid var(--border-subtle); background:var(--bg-muted); border-radius:999px; padding:7px 10px; cursor:pointer; }
@@ -30,7 +32,10 @@
 .courseCell { background:var(--accent-soft); border-radius:8px; padding:6px; display:flex; flex-direction:column; gap:2px; font-size:12px; }
 .noTimeCard { margin-top:14px; border:1px dashed var(--border-strong); border-radius:var(--radius-md); padding:12px; }
 .noTimeCard h3 { display:flex; align-items:center; gap:7px; margin:0 0 8px; }
-.relaxedList { background:var(--warn-soft); border-radius:var(--radius-md); padding:10px 12px; margin-bottom:12px; }
+.relaxedList { background:var(--warn-soft); border-radius:var(--radius-md); padding:10px 12px; margin-bottom:10px; }
+.satisfiedList { background:var(--ok-soft); border-radius:var(--radius-md); padding:10px 12px; margin-bottom:10px; }
+.satisfiedList ul { margin:6px 0 0; padding-left:20px; }
+.prefItem { margin-top:6px; line-height:1.5; }
 .explanations { margin-top:12px; }
 .savedLink { display:inline-flex; align-items:center; gap:6px; margin-top:12px; color:var(--accent); }
 .qaRow { display:flex; gap:8px; }
