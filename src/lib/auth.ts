@@ -10,8 +10,27 @@ export const DEMO_USERS: Record<string, SessionUser> = {
   s1002: { id: "s1002", role: "student", display_name: "Student S1002" },
 };
 
+const PLACEHOLDER_SESSION_SECRET = "change-this-to-a-random-local-secret-before-demo";
+// Stored on globalThis so separately-bundled route handlers in the same Next.js
+// server process share the generated fallback secret (otherwise a token issued by
+// /api/auth could not be verified by /api/plan/* or /api/advisor/*).
+const globalForSessionSecret = globalThis as typeof globalThis & {
+  __sraSessionFallbackSecret?: string;
+};
+
+function getFallbackSecret(): string {
+  if (!globalForSessionSecret.__sraSessionFallbackSecret) {
+    globalForSessionSecret.__sraSessionFallbackSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return globalForSessionSecret.__sraSessionFallbackSecret;
+}
+
 function getSecret(): string {
-  return process.env.SESSION_SECRET || "dev-local-session-secret-change-in-env";
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret && envSecret !== PLACEHOLDER_SESSION_SECRET) {
+    return envSecret;
+  }
+  return getFallbackSecret();
 }
 
 function base64UrlEncode(input: string): string {
@@ -29,6 +48,10 @@ function sign(payloadB64: string): string {
     .digest("base64url");
 }
 
+function isValidRole(value: unknown): value is SessionUser["role"] {
+  return value === "admin" || value === "student";
+}
+
 export function createSessionToken(user: SessionUser): string {
   const payload = JSON.stringify({
     ...user,
@@ -40,48 +63,87 @@ export function createSessionToken(user: SessionUser): string {
 }
 
 export function verifySessionToken(token: string | undefined | null): SessionUser | null {
-  if (!token) return null;
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const [payloadB64, sig] = parts;
-  const expectedSig = sign(payloadB64);
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length) return null;
-  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
-
   try {
-    const parsed = JSON.parse(base64UrlDecode(payloadB64)) as SessionUser & {
-      exp?: number;
-    };
-    if (!parsed.id || !parsed.role) return null;
-    if (typeof parsed.exp === "number" && Date.now() > parsed.exp) return null;
+    if (typeof token !== "string" || !token) return null;
+    const parts = token.split(".");
+    if (parts.length !== 2) return null;
+    const [payloadB64, sig] = parts;
+    if (!payloadB64 || !sig) return null;
+    if (!/^[A-Za-z0-9_-]+$/.test(payloadB64) || !/^[A-Za-z0-9_-]+$/.test(sig)) {
+      return null;
+    }
+
+    const expectedSig = sign(payloadB64);
+    const sigBuf = Buffer.from(sig, "utf8");
+    const expBuf = Buffer.from(expectedSig, "utf8");
+    if (sigBuf.length !== expBuf.length) return null;
+    if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+
+    const parsed: unknown = JSON.parse(base64UrlDecode(payloadB64));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+
+    const record = parsed as Record<string, unknown>;
+    const id = record.id;
+    const role = record.role;
+    const exp = record.exp;
+
+    if (typeof id !== "string" || id.trim().length === 0) return null;
+    if (!isValidRole(role)) return null;
+    if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= Date.now()) {
+      return null;
+    }
+
+    const displayName =
+      typeof record.display_name === "string" && record.display_name.trim().length > 0
+        ? record.display_name
+        : id;
+
     return {
-      id: parsed.id,
-      role: parsed.role,
-      display_name: parsed.display_name || parsed.id,
+      id,
+      role,
+      display_name: displayName,
     };
   } catch {
     return null;
   }
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function parseCookieHeader(cookieHeader: string | null): Record<string, string> {
   const out: Record<string, string> = {};
   if (!cookieHeader) return out;
-  for (const part of cookieHeader.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    out[key] = decodeURIComponent(val);
+  try {
+    for (const part of cookieHeader.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx === -1) continue;
+      const key = part.slice(0, idx).trim();
+      if (!key) continue;
+      const val = part.slice(idx + 1).trim();
+      out[key] = safeDecodeURIComponent(val);
+    }
+  } catch {
+    // Ignore malformed cookie headers entirely
   }
   return out;
 }
 
 export function getSession(request: Request): SessionUser | null {
-  const cookies = parseCookieHeader(request.headers.get("cookie"));
-  return verifySessionToken(cookies[SESSION_COOKIE_NAME]);
+  try {
+    if (!request || !request.headers || typeof request.headers.get !== "function") {
+      return null;
+    }
+    const cookies = parseCookieHeader(request.headers.get("cookie"));
+    return verifySessionToken(cookies[SESSION_COOKIE_NAME]);
+  } catch {
+    return null;
+  }
 }
 
 export class AuthorizationError extends Error {
@@ -96,8 +158,8 @@ export class AuthorizationError extends Error {
 /**
  * Server-side ownership check:
  * - Unauthenticated => 401
- * - Student accessing another student's resource => 403
- * - Admin may access admin routes; for student data we also allow explicit check or restrict as needed
+ * - Non-admin accessing another student's resource => 403
+ * - Admin may access any student's data
  */
 export function assertOwnsStudent(
   session: SessionUser | null,
@@ -109,7 +171,7 @@ export function assertOwnsStudent(
       401
     );
   }
-  if (session.role === "student" && session.id !== studentId) {
+  if (session.role !== "admin" && session.id !== studentId) {
     throw new AuthorizationError(
       `Forbidden: student ${session.id} cannot access data belonging to ${studentId}. / غير مصرح: لا يمكنك الوصول إلى بيانات طالب آخر.`,
       403

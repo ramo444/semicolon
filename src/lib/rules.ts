@@ -1,4 +1,4 @@
-import { getQuoteForArticle, normalizeArabic } from "./guide.ts";
+import { getQuoteForArticle, normalizeArabic, normalizeDigits } from "./guide.ts";
 import type {
   Course,
   CourseEligibility,
@@ -58,7 +58,58 @@ export function isStudentOnProbation(plan: PlanState): boolean {
 function isSummerTerm(term?: string): boolean {
   if (!term) return false;
   const norm = normalizeArabic(term);
-  return norm === "s" || norm.endsWith(" s") || norm.includes("summer") || norm.includes("صيفي");
+  if (norm.includes("summer") || norm.includes("صيف")) return true;
+  // "S", "SU", "2026-S", "2026 S", etc. (Article 2: S is the summer symbol)
+  if (/(?:^|[\s_-])(?:s|su)(?:$|[\s_-])/.test(norm)) return true;
+  // Common 3rd-semester naming such as "2026-3"
+  if (/^\d{4}\s*[-/]\s*3$/.test(normalizeDigits(term.trim()))) return true;
+  return false;
+}
+
+/** Compares academic terms using numeric year/semester tokens (so 2025-10 > 2025-2). */
+function compareTerms(a?: string, b?: string): number {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  const na = normalizeDigits(normalizeArabic(a));
+  const nb = normalizeDigits(normalizeArabic(b));
+  const sa = termSortTuple(na);
+  const sb = termSortTuple(nb);
+  if (sa && sb) {
+    if (sa.year !== sb.year) return sa.year - sb.year;
+    if (sa.season !== sb.season) return sa.season - sb.season;
+  }
+  return na.localeCompare(nb, undefined, { numeric: true, sensitivity: "base" });
+}
+
+function termSortTuple(norm: string): { year: number; season: number } | null {
+  const yearMatch = norm.match(/(?:19|20)\d{2}/);
+  const year = yearMatch ? Number(yearMatch[0]) : 0;
+
+  if (/spring|ربيع/.test(norm)) return { year, season: 1 };
+  if (/summer|صيف/.test(norm)) return { year, season: 2 };
+  if (/fall|autumn|خريف/.test(norm)) return { year, season: 3 };
+  if (/winter|شتاء/.test(norm)) return { year, season: 0 };
+
+  const explicit = norm.match(/(\d{4})\D+(\d{1,2})\s*$/);
+  if (explicit) return { year: Number(explicit[1]), season: Number(explicit[2]) };
+  if (yearMatch) return { year, season: 0 };
+
+  // "s"/"su" suffix (summer symbol per Article 2)
+  if (/(?:^|[\s_-])(?:s|su)$/.test(norm.trim())) return { year, season: 3 };
+  return null;
+}
+
+/** Parses credit-hour prerequisites such as "90CH", "80 CH", "CH90", "90 ساعة", or "90". */
+function parseCreditHourPrereq(code: string): number | null {
+  const s = normalizeDigits(normalizeArabic(code)).replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  const m1 = s.match(/^(\d+)\s*(?:ch|cr|hrs?|ساعه|ساعات)$/i);
+  if (m1) return Number(m1[1]);
+  const m2 = s.match(/^(?:ch|cr|hrs?|ساعه|ساعات)\s*(\d+)$/i);
+  if (m2) return Number(m2[1]);
+  if (/^\d{2}$/.test(s)) return Number(s);
+  return null;
 }
 
 export function formatMinutes(min: number | null): string {
@@ -80,7 +131,9 @@ export function sectionsOverlap(a: Section, b: Section): boolean {
   ) {
     return false;
   }
-  const sharesDay = a.days.some((d) => b.days.includes(d));
+  const normADays = a.days.map((d) => d.trim().toLowerCase());
+  const normBDays = b.days.map((d) => d.trim().toLowerCase());
+  const sharesDay = normADays.some((d) => normBDays.includes(d));
   if (!sharesDay) return false;
   // Article 9: even a 1-minute overlap is a conflict
   return a.start_min < b.end_min && b.start_min < a.end_min;
@@ -133,18 +186,36 @@ export function findSectionsForCourse(
   const exact = sections.filter(
     (s) => s.course_code.toUpperCase() === upperCode && s.offered
   );
-  if (exact.length > 0) {
-    return { matched: exact, matchedViaName: false };
-  }
 
   const normEn = canonicalCourseName(course.name_en);
   const normAr = course.name_ar ? canonicalCourseName(course.name_ar) : "";
-  const byName = sections.filter((s) => {
+  const byNameDifferentCode = sections.filter((s) => {
     if (!s.offered || !s.course_name_raw) return false;
+    if (s.course_code.toUpperCase() === upperCode) return false;
     const ns = canonicalCourseName(s.course_name_raw);
     return (normEn.length >= 3 && ns === normEn) || (normAr.length >= 3 && ns === normAr);
   });
-  return { matched: byName, matchedViaName: byName.length > 0 };
+
+  if (exact.length > 0) {
+    const hasOpenSeat = exact.some((s) => s.seats === null || s.seats > 0);
+    if (hasOpenSeat) {
+      return { matched: exact, matchedViaName: false };
+    }
+    // Exact-code offerings exist but are all full: also consider same-name sections
+    // listed under a different code so R5 does not report "all full" prematurely.
+    if (byNameDifferentCode.length > 0) {
+      return {
+        matched: [...exact, ...byNameDifferentCode],
+        matchedViaName: true,
+      };
+    }
+    return { matched: exact, matchedViaName: false };
+  }
+
+  return {
+    matched: byNameDifferentCode,
+    matchedViaName: byNameDifferentCode.length > 0,
+  };
 }
 
 /**
@@ -161,16 +232,20 @@ function getCourseLatestStatus(
   latestGrade?: Grade;
 } {
   const targetCourse = catalog.find(
-    (c) => c.code.toUpperCase() === courseCode.toUpperCase()
+    (c) => c.code.toUpperCase() === courseCode.trim().toUpperCase()
   );
-  const normTargetEn = targetCourse ? normalizeArabic(targetCourse.name_en) : "";
+  const normTargetEn = targetCourse ? canonicalCourseName(targetCourse.name_en) : "";
   const normTargetAr =
-    targetCourse && targetCourse.name_ar ? normalizeArabic(targetCourse.name_ar) : "";
+    targetCourse && targetCourse.name_ar ? canonicalCourseName(targetCourse.name_ar) : "";
+  const targetCode = courseCode.trim().toUpperCase();
 
+  // Ignore unresolved/unclear rows (Person 2 resolves them before confirmation) and
+  // match records by code first, then by canonical normalized name (same-name/different-code).
   const matches = planCourses.filter((rec) => {
-    if (rec.code.toUpperCase() === courseCode.toUpperCase()) return true;
+    if (rec.unclear) return false;
+    if (rec.code.trim().toUpperCase() === targetCode) return true;
     if (rec.name_raw) {
-      const nr = normalizeArabic(rec.name_raw);
+      const nr = canonicalCourseName(rec.name_raw);
       return (
         (normTargetEn.length >= 3 && nr === normTargetEn) ||
         (normTargetAr.length >= 3 && nr === normTargetAr)
@@ -181,23 +256,42 @@ function getCourseLatestStatus(
 
   if (matches.length === 0) return { status: "NOT_TAKEN" };
 
-  // Sort stably by term if provided, preserving original file order otherwise
-  const hasTerms = matches.some((m) => Boolean(m.term));
-  const ordered = hasTerms
-    ? [...matches].sort((a, b) => (a.term || "").localeCompare(b.term || ""))
-    : matches;
+  // W / I / IN_PROGRESS are not final attempts and never erase an earlier final grade
+  // (aligns with Article 15 and Person 2's applyRepeatPolicy).
+  const indexedFinal = matches
+    .map((rec, idx) => ({ rec, idx }))
+    .filter(
+      ({ rec }) =>
+        rec.grade !== "W" && rec.grade !== "I" && rec.grade !== "IN_PROGRESS"
+    );
 
-  const latest = ordered[ordered.length - 1];
-  if (latest.grade === "IN_PROGRESS") {
+  if (indexedFinal.length > 0) {
+    const hasTermInfo = indexedFinal.some(({ rec }) => Boolean(rec.term && rec.term.trim()));
+    const ordered = [...indexedFinal].sort((a, b) => {
+      if (hasTermInfo) {
+        const tc = compareTerms(a.rec.term, b.rec.term);
+        if (tc !== 0) return tc;
+      }
+      // When terms are missing/equal: prefer the higher grade, then the later row.
+      const gpDiff = (GRADE_RANK[a.rec.grade] ?? -99) - (GRADE_RANK[b.rec.grade] ?? -99);
+      if (gpDiff !== 0) return gpDiff;
+      return a.idx - b.idx;
+    });
+
+    // Per Article 12: when a course is repeated, the latest attempt replaces earlier ones.
+    const latest = ordered[ordered.length - 1].rec;
+    if (isPassingGrade(latest.grade)) {
+      return { status: "PASSED", latestGrade: latest.grade };
+    }
+    return { status: "FAILED_OR_WITHDRAWN", latestGrade: latest.grade };
+  }
+
+  // No final attempt: currently studying it is surfaced as IN_PROGRESS; otherwise W/I.
+  if (matches.some((rec) => rec.grade === "IN_PROGRESS")) {
     return { status: "IN_PROGRESS", latestGrade: "IN_PROGRESS" };
   }
-
-  // Per Article 12: when a course is repeated, the latest grade replaces the previous one.
-  // Ignore W when a later final attempt exists; if the latest attempt itself is W/I/F, it is not passed.
-  if (isPassingGrade(latest.grade)) {
-    return { status: "PASSED", latestGrade: latest.grade };
-  }
-  return { status: "FAILED_OR_WITHDRAWN", latestGrade: latest.grade };
+  const last = matches[matches.length - 1];
+  return { status: "FAILED_OR_WITHDRAWN", latestGrade: last.grade };
 }
 
 export interface ValidateOptions {
@@ -322,9 +416,8 @@ export function validateSchedule(
 
     // R1: Prerequisites (supports both course codes AND credit-hour thresholds like 90CH / 80CH)
     for (const prereqCode of course.prereqs) {
-      const chMatch = prereqCode.trim().match(/^(\d+)\s*CH$/i);
-      if (chMatch) {
-        const requiredHours = Number(chMatch[1]);
+      const requiredHours = parseCreditHourPrereq(prereqCode);
+      if (requiredHours !== null) {
         if (plan.completed_credits < requiredHours) {
           addViolation(
             "R1",
@@ -397,6 +490,15 @@ export function validateSchedule(
           { course_code: course.code, section_id: section.id, keyword: ["C أو أعلى", "repeat"] }
         );
       }
+    } else if (selfStatus.status === "IN_PROGRESS") {
+      // A course currently being studied cannot be registered again in the same term.
+      addViolation(
+        "R7",
+        12,
+        `المادة ${course.code} قيد الدراسة حالياً (IN_PROGRESS) ولا يمكن تسجيلها مرة أخرى في الوقت نفسه.`,
+        `Course ${course.code} is currently in progress and cannot be registered again at the same time.`,
+        { course_code: course.code, section_id: section.id, keyword: ["إعادة", "repeat"] }
+      );
     }
   }
 
@@ -405,9 +507,20 @@ export function validateSchedule(
     for (let j = i + 1; j < resolved.length; j++) {
       const a = resolved[i].section;
       const b = resolved[j].section;
-      if (a.course_code.toUpperCase() === b.course_code.toUpperCase()) continue;
+      const keyA = resolved[i].course
+        ? resolved[i].course!.code.toUpperCase()
+        : a.course_code.toUpperCase();
+      const keyB = resolved[j].course
+        ? resolved[j].course!.code.toUpperCase()
+        : b.course_code.toUpperCase();
+      // Duplicate sections of the same (resolved) course are reported once as R8.
+      if (keyA === keyB) continue;
       if (sectionsOverlap(a, b)) {
-        const sharedDays = a.days.filter((d) => b.days.includes(d)).join(", ");
+        const sharedDays = a.days
+          .filter((d) =>
+            b.days.some((bd) => bd.trim().toLowerCase() === d.trim().toLowerCase())
+          )
+          .join(", ");
         addViolation(
           "R3",
           9,
@@ -433,51 +546,61 @@ export function validateSchedule(
         { keyword: ["الفصل الصيفي", "summer"] }
       );
     }
-  } else if (onProbation) {
-    if (totalCredits > 12) {
-      addViolation(
-        "R4",
-        5,
-        `مجموع الساعات (${totalCredits}) يتجاوز الحد الأقصى للطالب الموضوع تحت الإنذار الأكاديمي (12 ساعة).`,
-        `Total credits (${totalCredits}) exceeds the probation maximum of 12 credit hours.`,
-        { keyword: ["12 ساعة", "probation"] }
-      );
-    }
-  } else if (totalCredits > 21) {
-    addViolation(
-      "R4",
-      4,
-      `مجموع الساعات (${totalCredits}) يتجاوز السقف الأعلى المطلق المسموح به في الفصل الرئيسي (21 ساعة حتى مع موافقة المرشد).`,
-      `Total credits (${totalCredits}) exceeds the absolute regular-term maximum of 21 credit hours.`,
-      { keyword: ["21 ساعة", "21"] }
-    );
-  } else if (totalCredits > 18) {
-    if (!plan.advisor_approved || plan.gpa < 3.0) {
-      const missing: string[] = [];
-      if (plan.gpa < 3.0) missing.push(`المعدل المطلوب 3.0 أو أعلى (الحالي: ${plan.gpa})`);
-      if (!plan.advisor_approved) missing.push("موافقة المرشد الأكاديمي مطلوبة");
+  } else {
+    // Maximum-load checks (Article 4 overload / Article 5 probation)
+    if (onProbation) {
+      if (totalCredits > 12) {
+        addViolation(
+          "R4",
+          5,
+          `مجموع الساعات (${totalCredits}) يتجاوز الحد الأقصى للطالب الموضوع تحت الإنذار الأكاديمي (12 ساعة).`,
+          `Total credits (${totalCredits}) exceeds the probation maximum of 12 credit hours.`,
+          { keyword: ["12 ساعة", "probation"] }
+        );
+      }
+    } else if (totalCredits > 21) {
       addViolation(
         "R4",
         4,
-        `لا يمكن تسجيل ${totalCredits} ساعة (فوق 18 وحتى 21): ${missing.join(" و ")}.`,
-        `Cannot register ${totalCredits} credits (19–21 requires advisor approval and GPA >= 3.0; current GPA: ${plan.gpa}, approved: ${plan.advisor_approved}).`,
-        { keyword: ["عن 18 ساعة", "18"] }
+        `مجموع الساعات (${totalCredits}) يتجاوز السقف الأعلى المطلق المسموح به في الفصل الرئيسي (21 ساعة حتى مع موافقة المرشد).`,
+        `Total credits (${totalCredits}) exceeds the absolute regular-term maximum of 21 credit hours.`,
+        { keyword: ["21 ساعة", "21"] }
       );
+    } else if (totalCredits > 18) {
+      if (!plan.advisor_approved || plan.gpa < 3.0) {
+        const missing: string[] = [];
+        if (plan.gpa < 3.0) missing.push(`المعدل المطلوب 3.0 أو أعلى (الحالي: ${plan.gpa})`);
+        if (!plan.advisor_approved) missing.push("موافقة المرشد الأكاديمي مطلوبة");
+        addViolation(
+          "R4",
+          4,
+          `لا يمكن تسجيل ${totalCredits} ساعة (فوق 18 وحتى 21): ${missing.join(" و ")}.`,
+          `Cannot register ${totalCredits} credits (19–21 requires advisor approval and GPA >= 3.0; current GPA: ${plan.gpa}, approved: ${plan.advisor_approved}).`,
+          { keyword: ["عن 18 ساعة", "18"] }
+        );
+      }
     }
-  } else if (enforceMinCredits && totalCredits < 12) {
-    const required = plan.required_credits ?? DEFAULT_GRADUATION_CREDITS;
-    const remainingForGrad = Math.max(0, required - plan.completed_credits);
-    const allowedGraduatingException =
-      Boolean(plan.is_graduating) &&
-      (remainingForGrad === 0 || totalCredits <= remainingForGrad);
-    if (!allowedGraduatingException) {
-      addViolation(
-        "R4",
-        3,
-        `مجموع الساعات (${totalCredits}) أقل من الحد الأدنى للفصل الرئيسي (12 ساعة معتمدة).`,
-        `Total credits (${totalCredits}) is below the regular term minimum of 12 credit hours.`,
-        { keyword: ["عن 12 ساعة", "12"] }
-      );
+
+    // Minimum-load check (Article 3) applies independently of the maximum checks above.
+    if (enforceMinCredits && totalCredits < 12) {
+      const required = plan.required_credits ?? DEFAULT_GRADUATION_CREDITS;
+      const remainingForGrad = Math.max(0, required - plan.completed_credits);
+      // Article 3: only expected graduates registering the exact remaining hours
+      // needed to graduate (a partial load below 12 does not qualify).
+      const allowedGraduatingException =
+        Boolean(plan.is_graduating) &&
+        remainingForGrad > 0 &&
+        remainingForGrad < 12 &&
+        totalCredits === remainingForGrad;
+      if (!allowedGraduatingException) {
+        addViolation(
+          "R4",
+          3,
+          `مجموع الساعات (${totalCredits}) أقل من الحد الأدنى للفصل الرئيسي (12 ساعة معتمدة).`,
+          `Total credits (${totalCredits}) is below the regular term minimum of 12 credit hours.`,
+          { keyword: ["عن 12 ساعة", "12"] }
+        );
+      }
     }
   }
 
@@ -504,14 +627,52 @@ export function validateSchedule(
 
 /**
  * Shared single-course eligibility checker for Person 2 (/plan) and Person 3 (/advisor).
+ *
+ * Supports both calling conventions:
+ *   checkCourseEligibility(course, sections, plan, guide)                  // 4-arg contract
+ *   checkCourseEligibility(course, sections, plan, catalog, guide)         // 5-arg call sites
  */
+export function checkCourseEligibility(
+  course: Course,
+  sections: Section[],
+  plan: PlanState,
+  guide: GuideArticle[]
+): CourseEligibility;
 export function checkCourseEligibility(
   course: Course,
   sections: Section[],
   plan: PlanState,
   catalog: Course[],
   guide: GuideArticle[]
+): CourseEligibility;
+export function checkCourseEligibility(
+  course: Course,
+  sections: Section[],
+  plan: PlanState,
+  fourthArg: Course[] | GuideArticle[] | undefined,
+  fifthArg?: GuideArticle[]
 ): CourseEligibility {
+  const fourth = Array.isArray(fourthArg) ? fourthArg : [];
+  const looksLikeCourseList =
+    fourth.length > 0 &&
+    fourth.every(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        "credits" in item &&
+        "difficulty" in item
+    );
+  const guide: GuideArticle[] = Array.isArray(fifthArg)
+    ? fifthArg
+    : looksLikeCourseList
+      ? []
+      : (fourth as GuideArticle[]);
+  const catalog: Course[] = Array.isArray(fifthArg)
+    ? (fourth as Course[])
+    : looksLikeCourseList
+      ? (fourth as Course[])
+      : [course];
+
   // Check completed bucket (e.g., electives already satisfied)
   if (course.bucket && plan.completed_buckets?.[course.bucket]) {
     return {
@@ -538,15 +699,16 @@ export function checkCourseEligibility(
     };
   }
 
-  // Currently in progress
+  // Currently in progress (cannot be registered again in the same term)
   if (selfStatus.status === "IN_PROGRESS") {
     return {
       course,
       matched_sections: [],
       status: "NOT_ALLOWED",
-      reason_ar: `المادة قيد الدراسة حالياً (IN_PROGRESS).`,
-      reason_en: `Course is currently in progress.`,
-      source: getQuoteForArticle(guide, 6),
+      rule_code: "R7",
+      reason_ar: `المادة قيد الدراسة حالياً (IN_PROGRESS) ولا يمكن تسجيلها مرة أخرى.`,
+      reason_en: `Course is currently in progress and cannot be registered again.`,
+      source: getQuoteForArticle(guide, 12, ["إعادة", "repeat"]) ?? getQuoteForArticle(guide, 6),
     };
   }
 
@@ -582,9 +744,8 @@ export function checkCourseEligibility(
   // R1: Prerequisites (supports both course codes AND credit-hour thresholds like 90CH / 80CH)
   const inProgressPrereqs: string[] = [];
   for (const prereqCode of course.prereqs) {
-    const chMatch = prereqCode.trim().match(/^(\d+)\s*CH$/i);
-    if (chMatch) {
-      const requiredHours = Number(chMatch[1]);
+    const requiredHours = parseCreditHourPrereq(prereqCode);
+    if (requiredHours !== null) {
       if (plan.completed_credits < requiredHours) {
         return {
           course,

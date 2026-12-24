@@ -4,25 +4,32 @@ import { searchGuide } from "@/lib/guide.ts";
 import { assertAdmin, AuthorizationError, getSession } from "@/lib/auth.ts";
 
 export async function GET(request: Request) {
-  const { searchParams } = new URL(request.url);
-  const query = searchParams.get("q");
-  const dataset = getDataset();
+  try {
+    const { searchParams } = new URL(request.url);
+    const query = searchParams.get("q");
+    const dataset = getDataset();
 
-  if (query && query.trim().length > 0) {
-    const hits = searchGuide(dataset.guide, query, 5);
+    if (query && query.trim().length > 0) {
+      const hits = searchGuide(dataset.guide, query, 5);
+      return NextResponse.json({
+        query,
+        hits,
+        meta: dataset.meta,
+      });
+    }
+
     return NextResponse.json({
-      query,
-      hits,
+      catalog: dataset.catalog,
+      sections: dataset.sections,
+      guide: dataset.guide,
       meta: dataset.meta,
     });
+  } catch {
+    return NextResponse.json(
+      { error: "Failed to load dataset." },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json({
-    catalog: dataset.catalog,
-    sections: dataset.sections,
-    guide: dataset.guide,
-    meta: dataset.meta,
-  });
 }
 
 export async function DELETE(request: Request) {
