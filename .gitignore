@@ -1,0 +1,23 @@
+# dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# next.js
+.next/
+out/
+build/
+next-env.d.ts
+tsconfig.tsbuildinfo
+
+# runtime data & uploads (do not commit runtime student state)
+data-store/
+
+# env / secrets — NEVER commit API keys
+.env
+.env.local
+.env*.local
+
+# logs & os
+*.log
+.DS_Store
