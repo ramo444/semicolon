@@ -675,8 +675,10 @@ export default function AdminPage() {
                 <div className={`${styles.banner} ${styles.bannerWarn}`}>
                   <span>
                     No matching article found in the registration guide for{" "}
-                    <strong>&ldquo;{guideQuery}&rdquo;</strong>. The system does not guess when the
-                    guide holds no answer. / الدليل لا يحتوي على إجابة لهذا السؤال.
+                    <strong>&ldquo;{guideQuery}&rdquo;</strong>. The guide does not cover this
+                    question — please refer to the Admissions &amp; Registration Department. / لا
+                    يوجد نص في دليل التسجيل يجيب عن هذا السؤال، يرجى مراجعة دائرة القبول والتسجيل
+                    (المادة 19).
                   </span>
                 </div>
               ) : (

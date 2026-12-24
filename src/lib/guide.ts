@@ -142,7 +142,7 @@ export function parseGuideMarkdown(markdown: string): GuideArticle[] {
 export function getQuoteForArticle(
   guide: GuideArticle[],
   articleNo: number,
-  keyword?: string
+  keyword?: string | string[]
 ): GuideQuote | null {
   const article = guide.find((a) => a.article_no === articleNo);
   if (!article) return null;
@@ -161,16 +161,20 @@ export function getQuoteForArticle(
   }
 
   if (keyword) {
-    const normKw = normalizeArabic(keyword);
-    const matching = lines.find((line) =>
-      normalizeArabic(line).includes(normKw)
-    );
-    if (matching) {
-      return {
-        article_no: article.article_no,
-        page: article.page,
-        quote: matching,
-      };
+    const kwList = Array.isArray(keyword) ? keyword : [keyword];
+    for (const kw of kwList) {
+      const normKw = normalizeArabic(kw);
+      if (!normKw) continue;
+      const matching = lines.find((line) =>
+        normalizeArabic(line).includes(normKw)
+      );
+      if (matching) {
+        return {
+          article_no: article.article_no,
+          page: article.page,
+          quote: matching,
+        };
+      }
     }
   }
 

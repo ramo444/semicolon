@@ -8,6 +8,7 @@ interface ValidateBody {
   sections?: Section[];
   plan?: Partial<PlanState>;
   enforce_min_credits?: boolean;
+  term?: string;
 }
 
 export async function POST(request: Request) {
@@ -36,8 +37,11 @@ export async function POST(request: Request) {
     gpa: typeof body.plan?.gpa === "number" ? body.plan.gpa : 2.87,
     completed_credits:
       typeof body.plan?.completed_credits === "number" ? body.plan.completed_credits : 50,
+    required_credits:
+      typeof body.plan?.required_credits === "number" ? body.plan.required_credits : undefined,
     on_probation: Boolean(body.plan?.on_probation),
     advisor_approved: Boolean(body.plan?.advisor_approved),
+    is_graduating: Boolean(body.plan?.is_graduating),
     courses: Array.isArray(body.plan?.courses) ? body.plan.courses : [],
     unresolved_questions: [],
   };
@@ -47,7 +51,7 @@ export async function POST(request: Request) {
     plan,
     dataset.catalog,
     dataset.guide,
-    { enforceMinCredits: body.enforce_min_credits ?? true }
+    { enforceMinCredits: body.enforce_min_credits ?? true, term: body.term }
   );
 
   return NextResponse.json(result);

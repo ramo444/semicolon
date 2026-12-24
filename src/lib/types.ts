@@ -12,6 +12,7 @@ export type Grade =
   | "F"
   | "W"
   | "I"
+  | "P"
   | "IN_PROGRESS";
 
 export type UserRole = "admin" | "student";
@@ -119,6 +120,7 @@ export interface PlanState {
   required_credits?: number;
   on_probation: boolean;
   advisor_approved: boolean;
+  is_graduating?: boolean; // Article 3: expected graduate may take < 12 remaining credits
   completed_buckets?: Record<string, boolean>;
   courses: StudentCourseRecord[];
   unresolved_questions: UnresolvedQuestion[];
