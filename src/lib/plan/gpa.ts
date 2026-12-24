@@ -1,0 +1,284 @@
+import { isPassingGrade } from "../rules.ts";
+import { findCatalogCourseByName, normalizeCourseCode } from "./normalize.ts";
+import type { Course, Grade, StudentCourseRecord, UnresolvedQuestion } from "../types.ts";
+
+export const GRADE_POINTS: Record<Exclude<Grade, "W" | "I" | "IN_PROGRESS">, number> = {
+  A: 4.0,
+  "A-": 3.7,
+  "B+": 3.3,
+  B: 3.0,
+  "B-": 2.7,
+  "C+": 2.3,
+  C: 2.0,
+  "C-": 1.7,
+  "D+": 1.3,
+  D: 1.0,
+  F: 0.0,
+};
+
+export function isGpaCountableGrade(grade: Grade): boolean {
+  return grade !== "W" && grade !== "I" && grade !== "IN_PROGRESS";
+}
+
+function getCanonicalCourseKey(rec: StudentCourseRecord, catalog: Course[]): string {
+  const code = normalizeCourseCode(rec.code);
+  const exact = catalog.find((c) => normalizeCourseCode(c.code) === code);
+  if (exact) return normalizeCourseCode(exact.code);
+
+  const byName = findCatalogCourseByName(rec.name_raw, catalog);
+  if (byName) return normalizeCourseCode(byName.code);
+
+  return code;
+}
+
+function compareTerms(a?: string, b?: string): number {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  return a.localeCompare(b, undefined, { numeric: true });
+}
+
+const GRADE_POINT_ORDER: Record<Grade, number> = {
+  A: 4.0,
+  "A-": 3.7,
+  "B+": 3.3,
+  B: 3.0,
+  "B-": 2.7,
+  "C+": 2.3,
+  C: 2.0,
+  "C-": 1.7,
+  "D+": 1.3,
+  D: 1.0,
+  F: 0.0,
+  W: -1,
+  I: -1,
+  IN_PROGRESS: -2,
+};
+
+/**
+ * Applies Article 12 repeat policy:
+ * - W, I, and IN_PROGRESS never enter GPA or completed credits.
+ * - When a course has multiple graded attempts, the latest term's graded attempt
+ *   (or highest grade when terms are unspecified/identical) replaces earlier attempts
+ *   in GPA & completed credits.
+ */
+export function applyRepeatPolicy(
+  courses: StudentCourseRecord[],
+  catalog: Course[]
+): StudentCourseRecord[] {
+  const indexed = courses.map((rec, idx) => ({
+    rec: { ...rec, code: normalizeCourseCode(rec.code) },
+    idx,
+    key: getCanonicalCourseKey(rec, catalog),
+  }));
+
+  const groups = new Map<string, typeof indexed>();
+  for (const item of indexed) {
+    const list = groups.get(item.key) ?? [];
+    list.push(item);
+    groups.set(item.key, list);
+  }
+
+  const out: StudentCourseRecord[] = new Array(courses.length);
+
+  for (const group of groups.values()) {
+    const gradedAttempts = group.filter(
+      (g) => !g.rec.unclear && isGpaCountableGrade(g.rec.grade)
+    );
+
+    // Pick which graded attempt counts (Article 12: latest repeat replaces earlier grade)
+    let winningIdx = -1;
+    if (gradedAttempts.length > 0) {
+      const hasTermInfo = gradedAttempts.some((g) => Boolean(g.rec.term && g.rec.term.trim()));
+      const sorted = [...gradedAttempts].sort((a, b) => {
+        if (hasTermInfo) {
+          const tc = compareTerms(a.rec.term, b.rec.term);
+          if (tc !== 0) return tc;
+        }
+        // Fallback when terms are missing/equal: prefer highest grade, then later row index
+        const gpDiff = GRADE_POINT_ORDER[a.rec.grade] - GRADE_POINT_ORDER[b.rec.grade];
+        if (gpDiff !== 0) return gpDiff;
+        return a.idx - b.idx;
+      });
+      winningIdx = sorted[sorted.length - 1].idx;
+    }
+
+    const isMultiAttempt = group.length > 1;
+
+    for (const item of group) {
+      const counts = item.idx === winningIdx && !item.rec.unclear && isGpaCountableGrade(item.rec.grade);
+      out[item.idx] = {
+        ...item.rec,
+        counts_in_gpa: counts,
+        is_repeat: isMultiAttempt && item.idx !== winningIdx,
+      };
+    }
+  }
+
+  return out;
+}
+
+export interface GpaCalculationResult {
+  gpa: number;
+  completed_credits: number;
+  attempted_gpa_credits: number;
+  quality_points: number;
+  in_progress_credits: number;
+  on_probation: boolean;
+  courses: StudentCourseRecord[];
+  unknown_credit_courses: string[];
+  bucket_credits: Record<string, number>;
+}
+
+/**
+ * Resolves credit hours for a student course record from the catalog.
+ * Returns null if the course is not found in the catalog.
+ */
+function resolveCourseCredits(rec: StudentCourseRecord, catalog: Course[]): { credits: number | null; bucket?: string } {
+  const code = normalizeCourseCode(rec.code);
+  const exact = catalog.find((c) => normalizeCourseCode(c.code) === code);
+  if (exact) return { credits: exact.credits, bucket: exact.bucket };
+
+  const byName = findCatalogCourseByName(rec.name_raw, catalog);
+  if (byName) return { credits: byName.credits, bucket: byName.bucket };
+
+  return { credits: null };
+}
+
+/**
+ * Deterministic GPA & completed-credits calculator supporting:
+ * - Standard 4.0 scale (A=4.0, A-=3.7, ..., D=1.0, F=0.0)
+ * - Article 12 repeat replacement
+ * - Exclusion of W, I, and IN_PROGRESS from GPA and completed credits
+ * - Optional override credits map for courses missing from catalog
+ */
+export function calculateGpaAndCredits(
+  rawCourses: StudentCourseRecord[],
+  catalog: Course[],
+  creditOverrides: Record<string, number> = {}
+): GpaCalculationResult {
+  const courses = applyRepeatPolicy(rawCourses, catalog);
+  let qualityPoints = 0;
+  let attemptedGpaCredits = 0;
+  let completedCredits = 0;
+  let inProgressCredits = 0;
+  const unknownCreditCourses: string[] = [];
+  const bucketCredits: Record<string, number> = {};
+
+  for (const rec of courses) {
+    if (rec.unclear) continue;
+
+    const { credits: catalogCredits, bucket } = resolveCourseCredits(rec, catalog);
+    const override = creditOverrides[normalizeCourseCode(rec.code)];
+    const credits = catalogCredits ?? (typeof override === "number" && override > 0 ? override : null);
+
+    if (credits === null) {
+      if (!unknownCreditCourses.includes(rec.code)) {
+        unknownCreditCourses.push(rec.code);
+      }
+      continue;
+    }
+
+    if (rec.grade === "IN_PROGRESS") {
+      inProgressCredits += credits;
+      continue;
+    }
+
+    if (!rec.counts_in_gpa) {
+      continue;
+    }
+
+    if (isGpaCountableGrade(rec.grade)) {
+      const pts = GRADE_POINTS[rec.grade as Exclude<Grade, "W" | "I" | "IN_PROGRESS">];
+      qualityPoints += pts * credits;
+      attemptedGpaCredits += credits;
+    }
+
+    if (isPassingGrade(rec.grade)) {
+      completedCredits += credits;
+      if (bucket) {
+        bucketCredits[bucket] = (bucketCredits[bucket] ?? 0) + credits;
+      }
+    }
+  }
+
+  const gpa =
+    attemptedGpaCredits > 0
+      ? Math.round((qualityPoints / attemptedGpaCredits) * 100) / 100
+      : 0;
+
+  return {
+    gpa,
+    completed_credits: completedCredits,
+    attempted_gpa_credits: attemptedGpaCredits,
+    quality_points: Math.round(qualityPoints * 100) / 100,
+    in_progress_credits: inProgressCredits,
+    on_probation: attemptedGpaCredits > 0 && gpa < 2.0,
+    courses,
+    unknown_credit_courses: unknownCreditCourses,
+    bucket_credits: bucketCredits,
+  };
+}
+
+export interface PrintedComparison {
+  printed_gpa: number | null;
+  calculated_gpa: number;
+  gpa_matches: boolean;
+  printed_completed_credits: number | null;
+  calculated_completed_credits: number;
+  credits_match: boolean;
+  questions: UnresolvedQuestion[];
+}
+
+/**
+ * Compares printed GPA & completed credits extracted from the uploaded file against
+ * server-calculated values. Any mismatch generates an explicit confirmation question.
+ */
+export function comparePrintedVsCalculated(
+  printedGpa: number | null,
+  printedCredits: number | null,
+  calculatedGpa: number,
+  calculatedCredits: number
+): PrintedComparison {
+  const questions: UnresolvedQuestion[] = [];
+  const gpaMatches =
+    printedGpa === null || Math.abs(printedGpa - calculatedGpa) <= 0.02;
+  const creditsMatch =
+    printedCredits === null || printedCredits === calculatedCredits;
+
+  if (!gpaMatches && printedGpa !== null) {
+    questions.push({
+      id: "mismatch_gpa",
+      field: "gpa",
+      question_ar: `المعدل التراكمي المطبوع في الملف (${printedGpa.toFixed(2)}) يختلف عن المعدل المحسوب من المواد (${calculatedGpa.toFixed(2)}). أيهما يجب اعتماده؟ (تحقق من أي علامات ناقصة أو مكررة)`,
+      question_en: `Printed GPA (${printedGpa.toFixed(2)}) differs from calculated GPA (${calculatedGpa.toFixed(2)}). Please verify which value is accurate before confirming.`,
+      options: [
+        `Use calculated: ${calculatedGpa.toFixed(2)}`,
+        `Keep printed (verify courses): ${printedGpa.toFixed(2)}`,
+      ],
+    });
+  }
+
+  if (!creditsMatch && printedCredits !== null) {
+    questions.push({
+      id: "mismatch_credits",
+      field: "completed_credits",
+      question_ar: `الساعات المنجزة المطبوعة في الملف (${printedCredits}) تختلف عن الساعات المحسوبة (${calculatedCredits}). يرجى مراجعة المواد قبل التأكيد.`,
+      question_en: `Printed completed credits (${printedCredits}) differs from calculated credits (${calculatedCredits}). Please review your courses before confirming.`,
+      options: [
+        `Use calculated: ${calculatedCredits}`,
+        `Acknowledge mismatch (${printedCredits} printed vs ${calculatedCredits} calculated)`,
+      ],
+    });
+  }
+
+  return {
+    printed_gpa: printedGpa,
+    calculated_gpa: calculatedGpa,
+    gpa_matches: gpaMatches,
+    printed_completed_credits: printedCredits,
+    calculated_completed_credits: calculatedCredits,
+    credits_match: creditsMatch,
+    questions,
+  };
+}
