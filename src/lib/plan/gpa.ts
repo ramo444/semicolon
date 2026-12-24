@@ -83,9 +83,9 @@ const GRADE_POINT_ORDER: Record<Grade, number> = {
   "D+": 1.3,
   D: 1.0,
   F: 0.0,
+  P: 1,
   W: -1,
   I: -1,
-  P: 1,
   IN_PROGRESS: -2,
 };
 
