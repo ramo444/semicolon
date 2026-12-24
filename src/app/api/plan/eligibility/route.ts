@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { assertOwnsStudent, AuthorizationError, getSession } from "@/lib/auth.ts";
 import { getDataset, getPlan } from "@/lib/db.ts";
+import { getPlanMeta } from "@/lib/plan/parser.ts";
 import {
   computeEligibilityReport,
   simulateWhatIfEligibility,
@@ -130,7 +131,8 @@ export async function POST(request: Request) {
       validOverrides,
       dataset.catalog,
       dataset.sections,
-      dataset.guide
+      dataset.guide,
+      getPlanMeta(targetStudentId)?.credit_overrides ?? {}
     );
 
     return NextResponse.json(sim);

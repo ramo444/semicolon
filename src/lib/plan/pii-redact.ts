@@ -47,6 +47,33 @@ const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
 // Matches standalone 7-to-12-digit university/national IDs (both ASCII and Arabic-Indic)
 const STANDALONE_ID_REGEX = /(?<![A-Za-z0-9٠-٩۰-۹])([0-9٠-٩۰-۹]{7,12})(?![A-Za-z0-9٠-٩۰-۹])/g;
 
+// Report-style header: "رقم الطالب : 8800215 ريم خالد المثال التخصص : ..." (ID + student name on same line)
+const REPORT_ID_NAME_HEADER_REGEX =
+  /((?:رقم\s+الطالب|الرقم\s+الجامعي|الرقم\s+الاكاديمي|الرقم\s+الأكاديمي|student\s+id|university\s+id|academic\s+id|id\s*(?:no|number)?)\s*[:=\-–—]\s*)([0-9٠-٩۰-۹][0-9٠-٩۰-۹\-]{4,14})(\s+)([\u0600-\u06FFA-Za-z][\u0600-\u06FFA-Za-z\s]{2,60}?)(?=\s+(?:التخصص|الكلية|الجامعة|حالة|الحالة|الدرجة|سنة|الفصل|القسم|البرنامج|الخطة|major|college|university|status|degree|year|term|department|program)\s*[:：]|\s*(?:[:：|,;]|$))/i;
+
+const ACADEMIC_GRADE_TOKEN_RE =
+  /(?:^|\s)(?:[A-F][+-]?|W|I|P|تدرس|يدرس|ناجح[ةه]?|معفى|راسب|منسحب|غير\s+مكتمل|[أاإآبجدهرمغس][+\-]?)(?=\s|$)/;
+
+const ACADEMIC_TERM_TOKEN_RE =
+  /\b20\d{2}[-/]\d\b|\b20\d{2}\b.*(?:الأول|الثاني|الصيفي|الفصل|first|second|fall|spring|summer)|(?:الأول|الثاني|الصيفي|الفصل\s+الأول|الفصل\s+الثاني|first|second|fall|spring|summer)\b/i;
+
+/**
+ * Detects course-table rows so that numeric course codes (6-10 digits, e.g. 7701011101)
+ * are never confused with student/university IDs by the PII firewall.
+ */
+function isAcademicCourseRowLine(line: string, lineIndex: number): boolean {
+  const norm = normalizeDigits(line);
+  const longNums = norm.match(/(?<![A-Za-z0-9])\d{6,10}(?![A-Za-z0-9])/g) ?? [];
+  if (longNums.length === 0) return false;
+  // Dual-column / multi-course rows carry 2+ numeric course codes
+  if (longNums.length >= 2) return true;
+  // A course row carries a grade or academic term alongside the code
+  if (ACADEMIC_GRADE_TOKEN_RE.test(norm) || ACADEMIC_TERM_TOKEN_RE.test(norm)) return true;
+  // Wrapped continuation lines: a pure numeric course code alone on a later line
+  if (lineIndex >= 10 && /^\s*\d{6,10}\s*$/.test(norm)) return true;
+  return false;
+}
+
 // Inline labeled patterns (e.g. "Name: Ahmad Ali   ID: 202210456" on the same line)
 const INLINE_NAME_REGEX =
   /(?:student(?:\s+full)?\s+name|full\s+name|name|اسم\s+الطالب|الاسم\s+الكامل|الاسم)\s*[:=\-–—]\s*([^|\t\n,;]+?(?=\s{2,}|\s+(?:id|student\s+id|university\s+id|الرقم|رقم|major|gpa|التخصص|المعدل)|$))/gi;
@@ -56,26 +83,49 @@ const INLINE_ID_REGEX =
 
 const PHONE_REGEX = /(?:\+?\d{1,3}[\s\-]?)?(?:07\d[\s\-]?\d{3}[\s\-]?\d{4}|\d{3}[\s\-]\d{3}[\s\-]\d{4})/g;
 
+const REDACTION_TOKEN_REGEX = /\[REDACTED(?:_[A-Z_]+)?\]/g;
+const HEADER_STRUCTURAL_KEYWORDS =
+  /(?:gpa|credit|hour|course|code|grade|term|semester|study\s+plan|transcript|academic\s+report|university|college|faculty|department|major|program|معدل|ساعات|مادة|رمز|علامة|فصل|خطة|كشف|تقرير|جامعة|كلية|قسم|تخصص)/i;
+
+function stripRedactionTokens(line: string): string {
+  return line.replace(REDACTION_TOKEN_REGEX, " ").replace(/\s+/g, " ").trim();
+}
+
+function isLikelyStandaloneHeaderName(candidate: string): boolean {
+  return (
+    /^[A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+){1,4}$/.test(candidate) &&
+    candidate.length >= 5 &&
+    candidate.length <= 60
+  );
+}
+
 /**
  * Verifies that redacted text contains no obvious student name labels, university IDs, emails, or phones.
  */
 export function verifyNoPII(text: string): { clean: boolean; findings: string[] } {
   const findings: string[] = [];
-  const normalized = normalizeDigits(text);
 
-  if (EMAIL_REGEX.test(normalized)) {
+  if (EMAIL_REGEX.test(text)) {
     findings.push("email_detected");
   }
   EMAIL_REGEX.lastIndex = 0;
 
-  if (/\b\d{7,12}\b/.test(normalized)) {
-    // Allow placeholder like [REDACTED_ID] which has no digits
-    findings.push("long_numeric_id_detected");
-  }
-
-  for (const line of text.split(/\r?\n/)) {
+  const lines = text.split(/\r?\n/);
+  let longNumericLeak = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const trimmed = line.trim();
     if (!trimmed) continue;
+
+    // Numeric course codes on course-table rows are NOT PII
+    const normLine = normalizeDigits(line);
+    if (
+      /\b\d{7,12}\b/.test(normLine) &&
+      !isAcademicCourseRowLine(line, i)
+    ) {
+      longNumericLeak = true;
+    }
+
     if (
       /^(?:student\s+name|name|اسم\s+الطالب|الاسم)\s*[:=]/i.test(trimmed) &&
       !trimmed.includes("[REDACTED_NAME]")
@@ -90,6 +140,22 @@ export function verifyNoPII(text: string): { clean: boolean; findings: string[] 
     ) {
       findings.push("unredacted_id_label");
     }
+
+    // Top header lines must not contain an unlabeled standalone person name
+    // (e.g. "Sara Ahmad [REDACTED_ID]" leaking a name next to an already-redacted ID).
+    if (i < 5) {
+      const candidate = stripRedactionTokens(trimmed);
+      if (
+        candidate &&
+        !HEADER_STRUCTURAL_KEYWORDS.test(candidate) &&
+        isLikelyStandaloneHeaderName(candidate)
+      ) {
+        findings.push("unlabeled_header_name");
+      }
+    }
+  }
+  if (longNumericLeak) {
+    findings.unshift("long_numeric_id_detected");
   }
 
   return { clean: findings.length === 0, findings };
@@ -106,6 +172,22 @@ export function redactPII(rawText: string): RedactionResult {
   let emailCount = 0;
   let phoneCount = 0;
   let headerCount = 0;
+
+  // 0. Report-style header lines: "رقم الطالب : <id> <student name> التخصص : ..."
+  // Must run before generic inline ID redaction, otherwise the student name after the ID leaks.
+  text = text
+    .split("\n")
+    .map((line) => {
+      const m = line.match(REPORT_ID_NAME_HEADER_REGEX);
+      if (!m) return line;
+      idCount++;
+      nameCount++;
+      return line.replace(
+        REPORT_ID_NAME_HEADER_REGEX,
+        "Student ID: [REDACTED_ID] | Student Name: [REDACTED_NAME] "
+      );
+    })
+    .join("\n");
 
   // 1. Redact inline name/ID pairs first (handles single-line headers like "Name: X   ID: 12345678")
   text = text.replace(INLINE_NAME_REGEX, () => {
@@ -150,16 +232,23 @@ export function redactPII(rawText: string): RedactionResult {
   }
   PHONE_REGEX.lastIndex = 0;
 
-  // 4. Redact standalone 7-to-12-digit university/national IDs (both ASCII & Arabic-Indic)
-  text = text.replace(STANDALONE_ID_REGEX, (match) => {
-    // Do not redact decimal numbers or already bracketed tokens
-    const ascii = normalizeDigits(match);
-    if (ascii.length >= 7 && ascii.length <= 12) {
-      idCount++;
-      return "[REDACTED_ID]";
-    }
-    return match;
-  });
+  // 4. Redact standalone 7-to-12-digit university/national IDs (both ASCII & Arabic-Indic),
+  // but NEVER numeric course codes on academic course-table rows.
+  text = text
+    .split("\n")
+    .map((line, lineIndex) => {
+      if (isAcademicCourseRowLine(line, lineIndex)) return line;
+      return line.replace(STANDALONE_ID_REGEX, (match) => {
+        // Do not redact decimal numbers or already-bracketed tokens
+        const ascii = normalizeDigits(match);
+        if (ascii.length >= 7 && ascii.length <= 12) {
+          idCount++;
+          return "[REDACTED_ID]";
+        }
+        return match;
+      });
+    })
+    .join("\n");
 
   // 5. Inspect the top 5 header lines for unlabeled standalone student names (e.g. a name line right under the university title)
   const lines = text.split(/\r?\n/);
@@ -167,22 +256,20 @@ export function redactPII(rawText: string): RedactionResult {
   for (let i = 0; i < maxHeaderLines; i++) {
     const line = lines[i].trim();
     if (!line) continue;
-    // Skip lines already redacted or clearly containing structural keywords (GPA, Credits, Course table headers, etc.)
-    if (
-      line.includes("[REDACTED") ||
-      /(?:gpa|credit|hour|course|code|grade|term|semester|study\s+plan|transcript|academic\s+report|university|college|faculty|department|معدل|ساعات|مادة|رمز|علامة|فصل|خطة|كشف|تقرير|جامعة|كلية|قسم|تخصص|major|program)/i.test(
-        line
-      )
-    ) {
+    // Inspect the line with redaction markers stripped, so a mixed line such as
+    // "Sara Ahmad [REDACTED_ID]" still has its unlabeled name removed.
+    const candidate = stripRedactionTokens(line);
+    if (!candidate) continue;
+    // Skip lines that clearly contain structural keywords (GPA, Credits, Course table headers, etc.)
+    if (HEADER_STRUCTURAL_KEYWORDS.test(candidate)) {
       continue;
     }
-    // If line is purely 2–4 alphabetic words (English or Arabic) with no digits, treat as a potential unlabeled student name in header
-    const isLikelyName =
-      /^[A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+){1,4}$/.test(line) &&
-      line.length >= 5 &&
-      line.length <= 60;
-    if (isLikelyName) {
-      lines[i] = "[REDACTED_HEADER_NAME]";
+    // If the remaining content is purely 2–5 alphabetic words (English or Arabic) with no digits,
+    // treat it as a potential unlabeled student name in the header.
+    if (isLikelyStandaloneHeaderName(candidate)) {
+      lines[i] = line.includes("[REDACTED")
+        ? line.replace(candidate, "[REDACTED_HEADER_NAME]")
+        : "[REDACTED_HEADER_NAME]";
       headerCount++;
     }
   }

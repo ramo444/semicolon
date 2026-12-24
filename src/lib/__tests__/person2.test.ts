@@ -16,6 +16,7 @@ import {
 import {
   calculateGpaAndCredits,
   comparePrintedVsCalculated,
+  GRADE_POINTS,
 } from "../plan/gpa.ts";
 import {
   detectPromptInjection,
@@ -67,6 +68,7 @@ const SECTIONS: Section[] = [
 
 test("PII Firewall strips English/Arabic names, university IDs, emails, and phones", () => {
   const raw = [
+    "Sara Ahmad 202210456",
     "Student Name: Ahmad Mohammad Ali",
     "الرقم الجامعي: ٢٠٢٢١٠٤٥٦",
     "Email: ahmad@univ.edu.jo",
@@ -85,8 +87,11 @@ test("PII Firewall strips English/Arabic names, university IDs, emails, and phon
   assert.ok(!res.redactedText.includes("ahmad@univ.edu.jo"));
   assert.ok(!res.redactedText.includes("0791234567"));
   assert.ok(!res.redactedText.includes("2023998877"));
+  assert.ok(!res.redactedText.includes("Sara Ahmad"));
+  assert.ok(!res.redactedText.includes("Ahmad Mohammad Ali"));
   assert.ok(res.redactedText.includes("CS101"));
   assert.equal(verifyNoPII(res.redactedText).clean, true);
+  assert.equal(verifyNoPII("Sara Ahmad [REDACTED_ID]").clean, false);
 
   assert.throws(() => assertVisionHeaderRedacted(false));
   assert.doesNotThrow(() => assertVisionHeaderRedacted(true));
@@ -137,6 +142,19 @@ test("GPA calculator applies Article 12 repeat policy and excludes IN_PROGRESS/W
   assert.equal(calc.courses[0].is_repeat, true);
   assert.equal(calc.courses[0].counts_in_gpa, false);
   assert.equal(calc.courses[1].counts_in_gpa, true);
+
+  // P (Pass/Exemption): earns completed credits but never enters GPA/attempted credits.
+  assert.equal((GRADE_POINTS as Record<string, number | undefined>).P, undefined);
+  const withP = calculateGpaAndCredits(
+    [
+      { code: "CS101", grade: "B", term: "20241", counts_in_gpa: true },
+      { code: "CS102", grade: "P", term: "20242", counts_in_gpa: false },
+    ],
+    CATALOG
+  );
+  assert.equal(withP.completed_credits, 6);
+  assert.equal(withP.attempted_gpa_credits, 3);
+  assert.equal(withP.gpa, 3.0);
 
   const cmp = comparePrintedVsCalculated(2.9, 9, calc.gpa, calc.completed_credits);
   assert.equal(cmp.gpa_matches, false);
@@ -215,6 +233,72 @@ test("Pure-TS PDF extractor reads FlateDecode stream cleanly", () => {
   assert.ok(!parsed.last_llm_payload.redacted_text_sent.includes("Hidden Person"));
 });
 
+test("Parser handles Arabic report layout: تدرس, معفى/ناجح (P), blank rows, and credits outside catalog", () => {
+  const reportText = [
+    "اسم الطالب: ريم خالد المثال",
+    "الرقم الجامعي: ٢٠٢٢١٠٤٥٦",
+    "المعدل التراكمي: ٤٫٠٠ عدد الساعات المنجزة: ٩ ساعات الخطة: ١٢",
+    "CS101 مقدمة في البرمجة 3 أ    CS102 البرمجة الكائنية 3 تدرس",
+    "CS201 تراكيب البيانات 3 معفى***    CS205 قواعد البيانات 3",
+    "ELC101 تذوق فني 3 ناجح",
+  ].join("\n");
+
+  const parsed = parseStudyPlan({
+    studentId: "s1001",
+    catalog: CATALOG,
+    rawText: reportText,
+    fileName: "report-sample.txt",
+  });
+
+  assert.equal(parsed.metadata.detected_layout, "report-sample");
+  assert.equal(parsed.metadata.printed_gpa, 4);
+  assert.equal(parsed.metadata.printed_completed_credits, 9);
+  assert.equal(parsed.plan.unresolved_questions.length, 0);
+  assert.equal(parsed.plan.confirmed, false);
+
+  // Blank-grade row (CS205) is skipped rather than flagged as an unclear grade.
+  assert.equal(parsed.plan.courses.length, 4);
+  const cs102 = parsed.plan.courses.find((c) => c.code === "CS102");
+  assert.equal(cs102?.grade, "IN_PROGRESS");
+  assert.equal(cs102?.term, undefined);
+
+  // معفى*** and ناجح => P: earned credits, excluded from GPA and attempted credits.
+  const cs201 = parsed.plan.courses.find((c) => c.code === "CS201");
+  assert.equal(cs201?.grade, "P");
+  assert.equal(cs201?.counts_in_gpa, false);
+
+  // Only CS101 (A, 3 CH) enters GPA => 4.00; P courses add 6 completed credits => 9 total.
+  assert.equal(parsed.calculation.gpa, 4);
+  assert.equal(parsed.calculation.attempted_gpa_credits, 3);
+  assert.equal(parsed.calculation.completed_credits, 9);
+  assert.equal(parsed.printed_comparison.gpa_matches, true);
+  assert.equal(parsed.printed_comparison.credits_match, true);
+
+  // PII never reaches the recorded outbound payload.
+  const sent = parsed.last_llm_payload.redacted_text_sent;
+  assert.ok(!sent.includes("ريم خالد المثال"));
+  assert.ok(!sent.includes("202210456"));
+
+  // Non-catalog remedial exemption: printed credit hours are preserved as server-side overrides
+  // so the confirmation route can recompute the same completed credits without trusting the client.
+  const remedial = parseStudyPlan({
+    studentId: "s1001",
+    catalog: CATALOG,
+    rawText: "7706061098 مهارات الحاسوب 3 معفى\n",
+    fileName: "remedial.txt",
+  });
+  assert.equal(remedial.plan.unresolved_questions.length, 0);
+  assert.equal(remedial.credit_overrides["7706061098"], 3);
+  assert.equal(remedial.calculation.completed_credits, 3);
+  const recalculated = calculateGpaAndCredits(
+    remedial.plan.courses,
+    CATALOG,
+    remedial.credit_overrides
+  );
+  assert.equal(recalculated.completed_credits, 3);
+  assert.equal(recalculated.gpa, 0);
+});
+
 test("Eligibility report & What-If simulator cite guide verbatim and detect CONDITIONAL_ON_IN_PROGRESS", () => {
   const guide = parseGuideMarkdown(SAMPLE_GUIDE_MD);
   const plan: PlanState = {
@@ -254,8 +338,34 @@ test("Eligibility report & What-If simulator cite guide verbatim and detect COND
   const elc101 = report.not_allowed.find((n) => n.course.code === "ELC101");
   assert.ok(elc101);
 
+  // Every blocked course must expose a concrete rule_code for the API contract.
+  assert.ok(report.not_allowed.every((n) => typeof n.rule_code === "string" && n.rule_code.length > 0));
+
   // What-If: failing CS102 (F) MUST newly block CS201 and NOT mutate the original plan
   const sim = simulateWhatIfEligibility(plan, { CS102: "F" }, CATALOG, SECTIONS, guide);
   assert.ok(sim.newly_blocked.some((d) => d.course_code === "CS201"));
+  // IN_PROGRESS -> F must now count in GPA (9 quality pts / 6 attempted credits = 1.50).
+  assert.equal(sim.simulated_gpa, 1.5);
+  assert.equal(sim.simulated_credits, 3);
+  assert.equal(sim.simulated_on_probation, true);
   assert.equal(plan.courses[1].grade, "IN_PROGRESS");
+
+  // Non-catalog exemption credits are preserved in What-If when server credit overrides are supplied.
+  const planWithExemption: PlanState = {
+    ...plan,
+    courses: [
+      { code: "CS101", grade: "B", counts_in_gpa: true },
+      { code: "CS102", grade: "IN_PROGRESS", counts_in_gpa: false },
+      { code: "7706061098", grade: "P", counts_in_gpa: false },
+    ],
+  };
+  const simWithOverride = simulateWhatIfEligibility(
+    planWithExemption,
+    { CS102: "F" },
+    CATALOG,
+    SECTIONS,
+    guide,
+    { "7706061098": 3 }
+  );
+  assert.equal(simWithOverride.simulated_credits, 6);
 });

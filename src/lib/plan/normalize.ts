@@ -17,6 +17,7 @@ export const VALID_GRADES: Grade[] = [
   "F",
   "W",
   "I",
+  "P",
   "IN_PROGRESS",
 ];
 
@@ -34,6 +35,7 @@ export const GRADE_LABELS_AR: Record<Grade, string> = {
   F: "F (راسب)",
   W: "W (منسحب)",
   I: "I (غير مكتمل)",
+  P: "P (ناجح / لا يدخل المعدل)",
   IN_PROGRESS: "IN_PROGRESS (تدرس حالياً)",
 };
 
@@ -63,6 +65,11 @@ const ARABIC_GRADE_MAP: Record<string, Grade> = {
   "غير مكتمل": "I",
   "غير مكتمله": "I",
   "غ": "I",
+  "ناجح": "P",
+  "ناجحة": "P",
+  "ناجحه": "P",
+  "معفى": "P",
+  "معفاه": "P",
   "تدرس": "IN_PROGRESS",
   "يدرس": "IN_PROGRESS",
   "قيد الدراسه": "IN_PROGRESS",
@@ -97,6 +104,9 @@ const ENGLISH_GRADE_MAP: Record<string, Grade> = {
   I: "I",
   INC: "I",
   INCOMPLETE: "I",
+  P: "P",
+  PASS: "P",
+  PASSED: "P",
   IP: "IN_PROGRESS",
   IN_PROGRESS: "IN_PROGRESS",
   "IN PROGRESS": "IN_PROGRESS",
@@ -128,7 +138,20 @@ export function normalizeGrade(raw: string): NormalizedGradeResult {
     return { grade: null, unclear: true, raw: original };
   }
 
-  // Explicitly illegible / placeholder tokens must NEVER be guessed
+  // Exemption / pass records: "معفى", "معفى***", "/معفى $$", "هـ/معفى", "ناجح"
+  // Article 15: P (Pass/Exemption) earns completed credits but is excluded from GPA.
+  // Must be checked before the generic illegible-symbol rule because fixtures may add ***/$.
+  if (/معفى|ناجح/.test(cleaned)) {
+    return { grade: "P", unclear: false, raw: original };
+  }
+
+  // Hybrid past-term status "تدرس/هـ": carries a recorded هـ (failing/withheld) grade,
+  // NOT a plain in-progress registration. Counts as attempted with 0 quality points.
+  if (/^تدرس\s*\/\s*[ههـ]$/.test(cleaned)) {
+    return { grade: "F", unclear: false, raw: original };
+  }
+
+  // Explicit illegible / placeholder tokens must NEVER be guessed
   if (
     /^[?*#\-_—–./\\~]+$/.test(cleaned) ||
     cleaned.includes("?") ||
@@ -352,7 +375,7 @@ export function looksLikeCourseCode(token: string): boolean {
   if (/^[A-Z]{2,6}\d{3,4}[A-Z]?$/.test(norm)) return true;
   // O/0 trap like CSO101, CS0101, MATHO101
   if (/^[A-Z]{2,6}[O0]\d{2,4}[A-Z]?$/.test(norm)) return true;
-  // Pure numeric 6-7 digit Jordanian university course code (e.g., 0901101, 1901101)
-  if (/^\d{6,7}$/.test(norm)) return true;
+  // Pure numeric university course code (e.g., 0901101, 7701011101, 1910011100)
+  if (/^\d{6,10}$/.test(norm)) return true;
   return false;
 }

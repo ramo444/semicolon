@@ -17,10 +17,8 @@ interface ConfirmPayload {
   }>;
   answers?: Record<string, string>;
   advisor_approved?: boolean;
-  on_probation?: boolean;
   completed_buckets?: Record<string, boolean>;
   required_credits?: number;
-  credit_overrides?: Record<string, number>;
 }
 
 const VALID_GRADE_SET = new Set<string>(VALID_GRADES);
@@ -43,6 +41,7 @@ export async function POST(request: Request) {
     assertOwnsStudent(session, targetStudentId);
 
     const existingPlan = getPlan(targetStudentId);
+    const existingMeta = getPlanMeta(targetStudentId);
     const dataset = getDataset();
 
     if (!Array.isArray(body.courses) || body.courses.length === 0) {
@@ -102,22 +101,22 @@ export async function POST(request: Request) {
         name_raw: raw.name_raw ? String(raw.name_raw).trim() : undefined,
         grade: gradeStr as Grade,
         term: raw.term ? String(raw.term).trim() : undefined,
-        counts_in_gpa: gradeStr !== "W" && gradeStr !== "I" && gradeStr !== "IN_PROGRESS",
+        counts_in_gpa:
+          gradeStr !== "W" && gradeStr !== "I" && gradeStr !== "P" && gradeStr !== "IN_PROGRESS",
         unclear: false,
       });
     }
 
     // Server ALWAYS recalculates GPA and completed credits deterministically (never trusts client GPA!)
+    // Credit hours for non-catalog rows come from the server-side parse metadata, never the request body.
     const calc = calculateGpaAndCredits(
       validatedCourses,
       dataset.catalog,
-      body.credit_overrides ?? {}
+      existingMeta?.credit_overrides ?? {}
     );
 
-    const onProbation =
-      typeof body.on_probation === "boolean"
-        ? body.on_probation || calc.on_probation
-        : calc.on_probation;
+    // Probation is derived deterministically from the recalculated GPA (never a stale client flag).
+    const onProbation = calc.on_probation;
 
     const confirmedPlan: PlanState = {
       student_id: targetStudentId,
@@ -125,9 +124,10 @@ export async function POST(request: Request) {
       gpa: calc.gpa,
       completed_credits: calc.completed_credits,
       required_credits:
-        typeof body.required_credits === "number" && body.required_credits > 0
+        existingPlan?.required_credits ??
+        (typeof body.required_credits === "number" && body.required_credits > 0
           ? body.required_credits
-          : existingPlan?.required_credits,
+          : undefined),
       on_probation: onProbation,
       advisor_approved: Boolean(body.advisor_approved),
       completed_buckets:
@@ -141,7 +141,6 @@ export async function POST(request: Request) {
     const saved = savePlan(confirmedPlan);
 
     // Refresh sidecar metadata stats after confirmation
-    const existingMeta = getPlanMeta(targetStudentId);
     if (existingMeta) {
       savePlanMeta({
         ...existingMeta,

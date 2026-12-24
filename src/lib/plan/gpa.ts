@@ -2,7 +2,7 @@ import { isPassingGrade } from "../rules.ts";
 import { findCatalogCourseByName, normalizeCourseCode } from "./normalize.ts";
 import type { Course, Grade, StudentCourseRecord, UnresolvedQuestion } from "../types.ts";
 
-export const GRADE_POINTS: Record<Exclude<Grade, "W" | "I" | "IN_PROGRESS">, number> = {
+export const GRADE_POINTS: Record<Exclude<Grade, "W" | "I" | "P" | "IN_PROGRESS">, number> = {
   A: 4.0,
   "A-": 3.7,
   "B+": 3.3,
@@ -17,7 +17,8 @@ export const GRADE_POINTS: Record<Exclude<Grade, "W" | "I" | "IN_PROGRESS">, num
 };
 
 export function isGpaCountableGrade(grade: Grade): boolean {
-  return grade !== "W" && grade !== "I" && grade !== "IN_PROGRESS";
+  // Article 15: P (Pass) counts as passed/completed but is excluded from GPA.
+  return grade !== "W" && grade !== "I" && grade !== "P" && grade !== "IN_PROGRESS";
 }
 
 function getCanonicalCourseKey(rec: StudentCourseRecord, catalog: Course[]): string {
@@ -52,6 +53,7 @@ const GRADE_POINT_ORDER: Record<Grade, number> = {
   F: 0.0,
   W: -1,
   I: -1,
+  P: 1,
   IN_PROGRESS: -2,
 };
 
@@ -170,7 +172,11 @@ export function calculateGpaAndCredits(
 
     const { credits: catalogCredits, bucket } = resolveCourseCredits(rec, catalog);
     const override = creditOverrides[normalizeCourseCode(rec.code)];
-    const credits = catalogCredits ?? (typeof override === "number" && override > 0 ? override : null);
+    const overrideCredits =
+      typeof override === "number" && Number.isFinite(override) && override >= 0
+        ? override
+        : null;
+    const credits = catalogCredits ?? overrideCredits;
 
     if (credits === null) {
       if (!unknownCreditCourses.includes(rec.code)) {
@@ -184,16 +190,14 @@ export function calculateGpaAndCredits(
       continue;
     }
 
-    if (!rec.counts_in_gpa) {
-      continue;
-    }
-
-    if (isGpaCountableGrade(rec.grade)) {
-      const pts = GRADE_POINTS[rec.grade as Exclude<Grade, "W" | "I" | "IN_PROGRESS">];
+    // W, I and P never enter the GPA calculation
+    if (isGpaCountableGrade(rec.grade) && rec.counts_in_gpa) {
+      const pts = GRADE_POINTS[rec.grade as Exclude<Grade, "W" | "I" | "P" | "IN_PROGRESS">];
       qualityPoints += pts * credits;
       attemptedGpaCredits += credits;
     }
 
+    // Passing grades (including P) earn completed credits; W, I, F and IN_PROGRESS do not
     if (isPassingGrade(rec.grade)) {
       completedCredits += credits;
       if (bucket) {
@@ -254,7 +258,7 @@ export function comparePrintedVsCalculated(
       question_en: `Printed GPA (${printedGpa.toFixed(2)}) differs from calculated GPA (${calculatedGpa.toFixed(2)}). Please verify which value is accurate before confirming.`,
       options: [
         `Use calculated: ${calculatedGpa.toFixed(2)}`,
-        `Keep printed (verify courses): ${printedGpa.toFixed(2)}`,
+        `Acknowledge mismatch (printed: ${printedGpa.toFixed(2)}, calculated: ${calculatedGpa.toFixed(2)})`,
       ],
     });
   }

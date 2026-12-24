@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -18,6 +18,18 @@ import type {
 } from "@/lib/types";
 import styles from "@/app/plan/plan.module.css";
 
+// Article 12/15: W, I, P and IN_PROGRESS never enter the GPA.
+function countsInGpa(grade: Grade): boolean {
+  return grade !== "W" && grade !== "I" && grade !== "P" && grade !== "IN_PROGRESS";
+}
+
+interface EditableCourseRow extends StudentCourseRecord {
+  // Stable React key so editing a course code never remounts the input.
+  _uid: number;
+  // Original parser row index, used to map question IDs (course:<idx>:...) even after deletions.
+  _origIdx?: number;
+}
+
 interface ConfirmationTableProps {
   plan: PlanState;
   printedComparison?: PrintedComparison | null;
@@ -33,21 +45,29 @@ export function ConfirmationTable({
   notesEn = [],
   onConfirmed,
 }: ConfirmationTableProps) {
-  const [courses, setCourses] = useState<StudentCourseRecord[]>(plan.courses);
+  const nextUidRef = useRef(0);
+  const makeRow = (row: StudentCourseRecord, origIdx?: number): EditableCourseRow => ({
+    ...row,
+    _uid: nextUidRef.current++,
+    _origIdx: origIdx,
+  });
+
+  const [courses, setCourses] = useState<EditableCourseRow[]>(() =>
+    plan.courses.map((c, idx) => makeRow(c, idx))
+  );
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [advisorApproved, setAdvisorApproved] = useState<boolean>(plan.advisor_approved);
-  const [onProbation, setOnProbation] = useState<boolean>(plan.on_probation);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Sync state when a newly uploaded plan arrives
   useEffect(() => {
-    setCourses(plan.courses);
+    setCourses(plan.courses.map((c, idx) => makeRow(c, idx)));
     setAnswers({});
     setAdvisorApproved(plan.advisor_approved);
-    setOnProbation(plan.on_probation);
     setError(null);
-  }, [plan.student_id, plan.confirmed, plan.courses, plan.advisor_approved, plan.on_probation]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plan.student_id, plan.confirmed, plan.courses, plan.advisor_approved]);
 
   const questions: UnresolvedQuestion[] = plan.unresolved_questions ?? [];
 
@@ -71,12 +91,13 @@ export function ConfirmationTable({
     // Automatically apply course-code / grade answers to the matching table row for convenience
     const fieldMatch = question.field.match(/^course:(\d+):(code|grade)$/);
     if (!fieldMatch) return;
-    const rowIdx = Number(fieldMatch[1]);
+    const origIdx = Number(fieldMatch[1]);
     const fieldType = fieldMatch[2];
 
     if (fieldType === "code") {
       if (option === "Remove row") {
-        // Keep row index intact by only flagging; user can delete via trash icon
+        // Actually remove the row targeted by this question (matched by original parser index).
+        setCourses((prev) => prev.filter((row) => row._origIdx !== origIdx));
         return;
       }
       const cleanedCode = option
@@ -84,18 +105,18 @@ export function ConfirmationTable({
         .replace(/\s*\(Keep as written\)\s*$/i, "")
         .trim();
       setCourses((prev) =>
-        prev.map((row, idx) => (idx === rowIdx ? { ...row, code: cleanedCode } : row))
+        prev.map((row) => (row._origIdx === origIdx ? { ...row, code: cleanedCode } : row))
       );
     } else if (fieldType === "grade") {
       if ((VALID_GRADES as string[]).includes(option)) {
         setCourses((prev) =>
-          prev.map((row, idx) =>
-            idx === rowIdx
+          prev.map((row) =>
+            row._origIdx === origIdx
               ? {
                   ...row,
                   grade: option as Grade,
                   unclear: false,
-                  counts_in_gpa: option !== "W" && option !== "I" && option !== "IN_PROGRESS",
+                  counts_in_gpa: countsInGpa(option as Grade),
                 }
               : row
           )
@@ -104,15 +125,14 @@ export function ConfirmationTable({
     }
   }
 
-  function updateRow(idx: number, patch: Partial<StudentCourseRecord>) {
+  function updateRow(uid: number, patch: Partial<StudentCourseRecord>) {
     setCourses((prev) =>
-      prev.map((row, i) => {
-        if (i !== idx) return row;
+      prev.map((row) => {
+        if (row._uid !== uid) return row;
         const next = { ...row, ...patch };
         if (patch.grade) {
           next.unclear = false;
-          next.counts_in_gpa =
-            patch.grade !== "W" && patch.grade !== "I" && patch.grade !== "IN_PROGRESS";
+          next.counts_in_gpa = countsInGpa(patch.grade);
         }
         return next;
       })
@@ -122,19 +142,19 @@ export function ConfirmationTable({
   function addEmptyRow() {
     setCourses((prev) => [
       ...prev,
-      {
+      makeRow({
         code: "",
         name_raw: "",
         grade: "B",
         term: "",
         counts_in_gpa: true,
         unclear: false,
-      },
+      }),
     ]);
   }
 
-  function removeRow(idx: number) {
-    setCourses((prev) => prev.filter((_, i) => i !== idx));
+  function removeRow(uid: number) {
+    setCourses((prev) => prev.filter((row) => row._uid !== uid));
   }
 
   async function handleConfirm() {
@@ -163,10 +183,16 @@ export function ConfirmationTable({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           student_id: plan.student_id,
-          courses,
+          courses: courses.map((row) => ({
+            code: row.code,
+            name_raw: row.name_raw,
+            grade: row.grade,
+            term: row.term,
+            counts_in_gpa: row.counts_in_gpa,
+            unclear: row.unclear,
+          })),
           answers,
           advisor_approved: advisorApproved,
-          on_probation: onProbation,
           required_credits: plan.required_credits,
         }),
       });
@@ -319,7 +345,7 @@ export function ConfirmationTable({
             ) : (
               courses.map((row, idx) => (
                 <tr
-                  key={`${idx}-${row.code}`}
+                  key={row._uid}
                   className={
                     row.unclear
                       ? styles.rowUnclear
@@ -336,7 +362,7 @@ export function ConfirmationTable({
                       type="text"
                       className={`${styles.input} mono`}
                       value={row.code}
-                      onChange={(e) => updateRow(idx, { code: e.target.value.toUpperCase() })}
+                      onChange={(e) => updateRow(row._uid, { code: e.target.value.toUpperCase() })}
                       placeholder="CS101"
                       style={{ width: 112 }}
                     />
@@ -346,7 +372,7 @@ export function ConfirmationTable({
                       type="text"
                       className={styles.input}
                       value={row.name_raw ?? ""}
-                      onChange={(e) => updateRow(idx, { name_raw: e.target.value })}
+                      onChange={(e) => updateRow(row._uid, { name_raw: e.target.value })}
                       placeholder="Course name"
                       style={{ width: "100%", minWidth: 160 }}
                     />
@@ -357,7 +383,7 @@ export function ConfirmationTable({
                       value={row.unclear ? "" : row.grade}
                       onChange={(e) => {
                         const val = e.target.value as Grade;
-                        if (val) updateRow(idx, { grade: val });
+                        if (val) updateRow(row._uid, { grade: val });
                       }}
                     >
                       <option value="">-- Select Grade --</option>
@@ -373,7 +399,7 @@ export function ConfirmationTable({
                       type="text"
                       className={`${styles.input} mono`}
                       value={row.term ?? ""}
-                      onChange={(e) => updateRow(idx, { term: e.target.value })}
+                      onChange={(e) => updateRow(row._uid, { term: e.target.value })}
                       placeholder="20251"
                       style={{ width: 100 }}
                     />
@@ -383,6 +409,8 @@ export function ConfirmationTable({
                       <span className="badge badge-warn">Unclear · يحتاج تأكيد</span>
                     ) : row.grade === "IN_PROGRESS" ? (
                       <span className="badge badge-accent">تدرس · IN_PROGRESS</span>
+                    ) : row.grade === "P" ? (
+                      <span className="badge badge-neutral">P · Passed (no GPA)</span>
                     ) : row.is_repeat ? (
                       <span className="badge badge-neutral">Repeat (Art. 12)</span>
                     ) : row.counts_in_gpa ? (
@@ -395,7 +423,7 @@ export function ConfirmationTable({
                     <button
                       type="button"
                       className="btn btn-danger-ghost"
-                      onClick={() => removeRow(idx)}
+                      onClick={() => removeRow(row._uid)}
                       title="Remove row"
                     >
                       <Trash2 size={14} />
@@ -418,16 +446,6 @@ export function ConfirmationTable({
           >
             <Plus size={15} /> Add Course Row
           </button>
-
-          <label className={styles.checkboxLabel}>
-            <input
-              type="checkbox"
-              checked={onProbation}
-              onChange={(e) => setOnProbation(e.target.checked)}
-              id="probation-checkbox"
-            />
-            Academic Probation (max 12 CH / الإنذار الأكاديمي)
-          </label>
 
           <label className={styles.checkboxLabel}>
             <input

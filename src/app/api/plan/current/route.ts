@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { assertOwnsStudent, AuthorizationError, getSession } from "@/lib/auth.ts";
 import { getPlan } from "@/lib/db.ts";
 import { getPlanMeta } from "@/lib/plan/parser.ts";
-import { getLastLLMPayload } from "@/lib/plan/pii-redact.ts";
 
 export async function GET(request: Request) {
   try {
@@ -24,7 +23,8 @@ export async function GET(request: Request) {
 
     const plan = getPlan(targetStudentId);
     const meta = getPlanMeta(targetStudentId);
-    const lastPayload = meta?.last_llm_payload ?? getLastLLMPayload();
+    // Never fall back to another student's global audit payload.
+    const lastPayload = meta?.last_llm_payload ?? null;
 
     return NextResponse.json({
       student_id: targetStudentId,

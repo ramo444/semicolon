@@ -1,5 +1,5 @@
 import { checkCourseEligibility } from "../rules.ts";
-import { calculateGpaAndCredits } from "./gpa.ts";
+import { calculateGpaAndCredits, isGpaCountableGrade } from "./gpa.ts";
 import { normalizeCourseCode } from "./normalize.ts";
 import type {
   Course,
@@ -24,7 +24,7 @@ export interface AllowedCourseItem {
 export interface NotAllowedCourseItem {
   course: Course;
   sections: Section[];
-  rule_code?: RuleCode;
+  rule_code: RuleCode;
   reason_ar: string;
   reason_en: string;
   source: GuideQuote | null;
@@ -78,7 +78,9 @@ export function computeEligibilityReport(
       notAllowed.push({
         course: result.course,
         sections: result.matched_sections,
-        rule_code: result.rule_code,
+        // Rule engine blocks already in-progress courses under the Article 12 repeat check
+        // without a rule_code; always expose a concrete code to satisfy the API contract.
+        rule_code: result.rule_code ?? "R7",
         reason_ar: result.reason_ar,
         reason_en: result.reason_en,
         source: result.source,
@@ -148,7 +150,8 @@ export function simulateWhatIfEligibility(
   overrides: Record<string, Grade>,
   catalog: Course[],
   sections: Section[],
-  guide: GuideArticle[]
+  guide: GuideArticle[],
+  creditOverrides: Record<string, number> = {}
 ): WhatIfResult {
   const normalizedOverrides: Record<string, Grade> = {};
   for (const [k, v] of Object.entries(overrides)) {
@@ -163,10 +166,12 @@ export function simulateWhatIfEligibility(
     const code = normalizeCourseCode(rec.code);
     if (Object.prototype.hasOwnProperty.call(normalizedOverrides, code)) {
       touched.add(code);
+      const simGrade = normalizedOverrides[code];
       return {
         ...rec,
-        grade: normalizedOverrides[code],
+        grade: simGrade,
         unclear: false,
+        counts_in_gpa: isGpaCountableGrade(simGrade),
       };
     }
     return { ...rec };
@@ -178,17 +183,17 @@ export function simulateWhatIfEligibility(
       simCourses.push({
         code,
         grade,
-        counts_in_gpa: grade !== "W" && grade !== "I" && grade !== "IN_PROGRESS",
+        counts_in_gpa: isGpaCountableGrade(grade),
       });
     }
   }
 
-  const simCalc = calculateGpaAndCredits(simCourses, catalog);
+  const simCalc = calculateGpaAndCredits(simCourses, catalog, creditOverrides);
   const simPlan: PlanState = {
     ...plan,
     gpa: simCalc.gpa,
     completed_credits: simCalc.completed_credits,
-    on_probation: plan.on_probation || simCalc.on_probation,
+    on_probation: simCalc.on_probation,
     courses: simCalc.courses,
   };
 

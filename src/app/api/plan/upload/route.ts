@@ -97,11 +97,14 @@ export async function POST(request: Request) {
       notes_en: parsed.notes_en,
       in_progress_credits: parsed.calculation.in_progress_credits,
       attempted_gpa_credits: parsed.calculation.attempted_gpa_credits,
+      credit_overrides: parsed.credit_overrides,
     };
     savePlanMeta(meta);
 
     return NextResponse.json({
       ok: true,
+      // Top-level PlanState fields (contract) plus the nested `plan` object used by the UI.
+      ...savedPlan,
       plan: savedPlan,
       meta,
       calculation: {
