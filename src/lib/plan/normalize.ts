@@ -141,7 +141,10 @@ export function normalizeGrade(raw: string): NormalizedGradeResult {
   // Exemption / pass records: "معفى", "معفى***", "/معفى $$", "هـ/معفى", "ناجح"
   // Article 15: P (Pass/Exemption) earns completed credits but is excluded from GPA.
   // Must be checked before the generic illegible-symbol rule because fixtures may add ***/$.
-  if (/معفى|ناجح/.test(cleaned)) {
+  const isExemptionOrPass =
+    !/(?:غير|not)\s+(?:معفى|ناجح[ةه]?)/i.test(cleaned) &&
+    (/معفى/.test(cleaned) || /(?:^|\s)ناجح[ةه]?(?=\s|$)/.test(cleaned));
+  if (isExemptionOrPass) {
     return { grade: "P", unclear: false, raw: original };
   }
 

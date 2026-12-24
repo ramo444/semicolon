@@ -1,5 +1,9 @@
 import { isPassingGrade } from "../rules.ts";
-import { findCatalogCourseByName, normalizeCourseCode } from "./normalize.ts";
+import {
+  findCatalogCourseByName,
+  normalizeCourseCode,
+  normalizeDigits,
+} from "./normalize.ts";
 import type { Course, Grade, StudentCourseRecord, UnresolvedQuestion } from "../types.ts";
 
 export const GRADE_POINTS: Record<Exclude<Grade, "W" | "I" | "P" | "IN_PROGRESS">, number> = {
@@ -32,10 +36,38 @@ function getCanonicalCourseKey(rec: StudentCourseRecord, catalog: Course[]): str
   return code;
 }
 
+function parseTermSortKey(term: string): number | null {
+  const norm = normalizeDigits(term).toLowerCase();
+  const yearMatch = norm.match(/(20\d{2})/);
+  if (!yearMatch) return null;
+  const year = Number(yearMatch[1]);
+  let rank = 0;
+  if (/الأول|الاول|first/.test(norm)) rank = 1;
+  else if (/الثاني|الثانى|second/.test(norm)) rank = 2;
+  else if (/الصيفي|الصيفى|summer/.test(norm)) rank = 3;
+  else if (/spring/.test(norm)) rank = 1;
+  else if (/fall/.test(norm)) rank = 2;
+  else if (/winter/.test(norm)) rank = 3;
+  else {
+    const suffix = norm.match(new RegExp(`${year}\\s*[-/]\\s*([123])`));
+    if (suffix) rank = Number(suffix[1]);
+  }
+  return year * 10 + rank;
+}
+
 function compareTerms(a?: string, b?: string): number {
   if (!a && !b) return 0;
   if (!a) return -1;
   if (!b) return 1;
+  const keyA = parseTermSortKey(a);
+  const keyB = parseTermSortKey(b);
+  if (keyA !== null && keyB !== null) {
+    if (keyA !== keyB) return keyA - keyB;
+    return a.localeCompare(b, undefined, { numeric: true });
+  }
+  // A term-tagged attempt is considered later than an attempt with no term info.
+  if (keyA !== null) return 1;
+  if (keyB !== null) return -1;
   return a.localeCompare(b, undefined, { numeric: true });
 }
 
@@ -84,11 +116,18 @@ export function applyRepeatPolicy(
   const out: StudentCourseRecord[] = new Array(courses.length);
 
   for (const group of groups.values()) {
+    // Recorded attempts include P (pass/exemption), since a later P replaces an earlier
+    // graded attempt. W, I and IN_PROGRESS never enter GPA/completed credits and do not
+    // erase an earlier recorded outcome.
     const gradedAttempts = group.filter(
-      (g) => !g.rec.unclear && isGpaCountableGrade(g.rec.grade)
+      (g) =>
+        !g.rec.unclear &&
+        g.rec.grade !== "W" &&
+        g.rec.grade !== "I" &&
+        g.rec.grade !== "IN_PROGRESS"
     );
 
-    // Pick which graded attempt counts (Article 12: latest repeat replaces earlier grade)
+    // Pick which attempt counts (Article 12: latest repeat replaces earlier grade)
     let winningIdx = -1;
     if (gradedAttempts.length > 0) {
       const hasTermInfo = gradedAttempts.some((g) => Boolean(g.rec.term && g.rec.term.trim()));
@@ -106,13 +145,15 @@ export function applyRepeatPolicy(
     }
 
     const isMultiAttempt = group.length > 1;
+    const hasWinner = winningIdx !== -1;
 
     for (const item of group) {
-      const counts = item.idx === winningIdx && !item.rec.unclear && isGpaCountableGrade(item.rec.grade);
+      const isWinner = item.idx === winningIdx;
+      const counts = isWinner && !item.rec.unclear && isGpaCountableGrade(item.rec.grade);
       out[item.idx] = {
         ...item.rec,
         counts_in_gpa: counts,
-        is_repeat: isMultiAttempt && item.idx !== winningIdx,
+        is_repeat: isMultiAttempt && hasWinner && !isWinner,
       };
     }
   }
@@ -197,8 +238,10 @@ export function calculateGpaAndCredits(
       attemptedGpaCredits += credits;
     }
 
-    // Passing grades (including P) earn completed credits; W, I, F and IN_PROGRESS do not
-    if (isPassingGrade(rec.grade)) {
+    // Passing grades (including P) earn completed credits; W, I, F and IN_PROGRESS do not.
+    // Article 12: only the winning (latest) attempt counts — superseded passing attempts
+    // never add duplicate completed or bucket credits.
+    if (isPassingGrade(rec.grade) && !rec.is_repeat) {
       completedCredits += credits;
       if (bucket) {
         bucketCredits[bucket] = (bucketCredits[bucket] ?? 0) + credits;

@@ -52,25 +52,61 @@ const REPORT_ID_NAME_HEADER_REGEX =
   /((?:رقم\s+الطالب|الرقم\s+الجامعي|الرقم\s+الاكاديمي|الرقم\s+الأكاديمي|student\s+id|university\s+id|academic\s+id|id\s*(?:no|number)?)\s*[:=\-–—]\s*)([0-9٠-٩۰-۹][0-9٠-٩۰-۹\-]{4,14})(\s+)([\u0600-\u06FFA-Za-z][\u0600-\u06FFA-Za-z\s]{2,60}?)(?=\s+(?:التخصص|الكلية|الجامعة|حالة|الحالة|الدرجة|سنة|الفصل|القسم|البرنامج|الخطة|major|college|university|status|degree|year|term|department|program)\s*[:：]|\s*(?:[:：|,;]|$))/i;
 
 const ACADEMIC_GRADE_TOKEN_RE =
-  /(?:^|\s)(?:[A-F][+-]?|W|I|P|تدرس|يدرس|ناجح[ةه]?|معفى|راسب|منسحب|غير\s+مكتمل|[أاإآبجدهرمغس][+\-]?)(?=\s|$)/;
+  /(?:^|\s)(?:[A-F][+-]?|W|I|P|تدرس(?:\s*\/\s*[ههـ])?|يدرس|ناجح[ةه]?|معفى[*$]*|\/معفى(?:\s*[*$]+)?|هـ\s*\/\s*معفى|راسب|منسحب|غير\s+مكتمل|ممتاز|جيد(?:\s+جد[ااً]?)?|مقبول|[أاإآبجدهرمغس][+\-]?)(?=\s|$)/;
 
+// No \b after Arabic alternatives: Arabic letters are non-word chars in JS regex.
 const ACADEMIC_TERM_TOKEN_RE =
-  /\b20\d{2}[-/]\d\b|\b20\d{2}\b.*(?:الأول|الثاني|الصيفي|الفصل|first|second|fall|spring|summer)|(?:الأول|الثاني|الصيفي|الفصل\s+الأول|الفصل\s+الثاني|first|second|fall|spring|summer)\b/i;
+  /20\d{2}\s*[-/]\s*\d|(?:الأول|الثاني|الصيفي|الاول|الثانى|الصيفى|الفصل|first|second|fall|spring|summer|winter)/i;
+
+/**
+ * Strict check for a course-table row (single or multi-course) carrying a numeric course code.
+ * Requires academic context (grade/term token plus credit/name, or a name + credit token) so a
+ * standalone student ID on a header/plain line is never whitelisted as a course code.
+ */
+function isClearAcademicRow(normLine: string): boolean {
+  const longNums =
+    normLine.match(/(?<![A-Za-z0-9])\d{6,10}(?![A-Za-z0-9])/g) ?? [];
+  if (longNums.length >= 2) return true;
+  if (longNums.length !== 1) return false;
+
+  const tokens = normLine.split(/\s+/).filter(Boolean);
+  const wordTokens = tokens.filter(
+    (t) => !longNums.includes(t) && /[A-Za-z\u0600-\u06FF]{2,}/.test(t)
+  );
+  const hasCreditDigit = tokens.some((t) =>
+    /^[0-6]$/.test(t.replace(/^[()\[\]]+|[()\[\]]+$/g, "").replace(/[.,;]+$/g, ""))
+  );
+  const hasGradeOrTerm =
+    ACADEMIC_GRADE_TOKEN_RE.test(normLine) || ACADEMIC_TERM_TOKEN_RE.test(normLine);
+
+  if (hasGradeOrTerm && wordTokens.length >= 1 && (hasCreditDigit || wordTokens.length >= 2)) {
+    return true;
+  }
+  return hasCreditDigit && wordTokens.length >= 2;
+}
 
 /**
  * Detects course-table rows so that numeric course codes (6-10 digits, e.g. 7701011101)
  * are never confused with student/university IDs by the PII firewall.
  */
-function isAcademicCourseRowLine(line: string, lineIndex: number): boolean {
+function isAcademicCourseRowLine(
+  line: string,
+  lineIndex: number,
+  allLines?: string[]
+): boolean {
   const norm = normalizeDigits(line);
-  const longNums = norm.match(/(?<![A-Za-z0-9])\d{6,10}(?![A-Za-z0-9])/g) ?? [];
-  if (longNums.length === 0) return false;
-  // Dual-column / multi-course rows carry 2+ numeric course codes
-  if (longNums.length >= 2) return true;
-  // A course row carries a grade or academic term alongside the code
-  if (ACADEMIC_GRADE_TOKEN_RE.test(norm) || ACADEMIC_TERM_TOKEN_RE.test(norm)) return true;
-  // Wrapped continuation lines: a pure numeric course code alone on a later line
-  if (lineIndex >= 10 && /^\s*\d{6,10}\s*$/.test(norm)) return true;
+  if (isClearAcademicRow(norm)) return true;
+
+  // Wrapped continuation lines: a pure numeric course code alone on its own line,
+  // protected only when an adjacent line is clearly an academic course row.
+  if (allLines && /^\s*\d{6,10}\s*$/.test(norm)) {
+    const prev = lineIndex > 0 ? normalizeDigits(allLines[lineIndex - 1]) : "";
+    const next =
+      lineIndex + 1 < allLines.length ? normalizeDigits(allLines[lineIndex + 1]) : "";
+    if ((prev && isClearAcademicRow(prev)) || (next && isClearAcademicRow(next))) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -81,7 +117,10 @@ const INLINE_NAME_REGEX =
 const INLINE_ID_REGEX =
   /(?:student\s+(?:id|no|number)|university\s+(?:id|no|number)|academic\s+id|reg\.?\s*no\.?|id\s*(?:no|number)?|رقم\s+الطالب|الرقم\s+الجامعي|الرقم\s+الاكاديمي|الرقم\s+الأكاديمي|الرقم\s+الوطني)\s*[:=\-–—]\s*([0-9٠-٩۰-۹\-]{5,15})/gi;
 
-const PHONE_REGEX = /(?:\+?\d{1,3}[\s\-]?)?(?:07\d[\s\-]?\d{3}[\s\-]?\d{4}|\d{3}[\s\-]\d{3}[\s\-]\d{4})/g;
+// Supports ASCII and Arabic-Indic digits; horizontal whitespace only so it never spans lines,
+// and boundaries so it cannot carve a phone out of a longer number.
+const PHONE_REGEX =
+  /(?<![0-9٠-٩۰-۹])(?:\+?[0-9٠-٩۰-۹]{1,3}[ \t\-]?)?(?:[0٠۰]?[7٧۷][0-9٠-٩۰-۹]{8}|[0-9٠-٩۰-۹]{3}[ \t\-][0-9٠-٩۰-۹]{3}[ \t\-][0-9٠-٩۰-۹]{4})(?![0-9٠-٩۰-۹])/g;
 
 const REDACTION_TOKEN_REGEX = /\[REDACTED(?:_[A-Z_]+)?\]/g;
 const HEADER_STRUCTURAL_KEYWORDS =
@@ -119,11 +158,12 @@ export function verifyNoPII(text: string): { clean: boolean; findings: string[] 
 
     // Numeric course codes on course-table rows are NOT PII
     const normLine = normalizeDigits(line);
-    if (
-      /\b\d{7,12}\b/.test(normLine) &&
-      !isAcademicCourseRowLine(line, i)
-    ) {
+    const isAcademicRow = isAcademicCourseRowLine(line, i, lines);
+    if (/\b\d{7,12}\b/.test(normLine) && !isAcademicRow) {
       longNumericLeak = true;
+    }
+    if (!isAcademicRow && new RegExp(PHONE_REGEX.source).test(line)) {
+      findings.push("phone_detected");
     }
 
     if (
@@ -216,28 +256,32 @@ export function redactPII(rawText: string): RedactionResult {
     return "Contact: [REDACTED_CONTACT]";
   });
 
-  // 3. Redact emails and phone numbers anywhere in the document
+  // 3. Redact emails and phone numbers anywhere in the document.
+  // Apply phones line-by-line on the original text (so Arabic-Indic digits are redacted too)
+  // and never touch academic course rows (numeric course codes can start with "07").
   text = text.replace(EMAIL_REGEX, () => {
     emailCount++;
     return "[REDACTED_EMAIL]";
   });
 
-  const normalizedPhones = normalizeDigits(text);
-  if (PHONE_REGEX.test(normalizedPhones)) {
-    PHONE_REGEX.lastIndex = 0;
-    text = text.replace(PHONE_REGEX, () => {
-      phoneCount++;
-      return "[REDACTED_PHONE]";
-    });
-  }
+  text = text
+    .split("\n")
+    .map((line, lineIndex, arr) => {
+      if (isAcademicCourseRowLine(line, lineIndex, arr)) return line;
+      return line.replace(PHONE_REGEX, () => {
+        phoneCount++;
+        return "[REDACTED_PHONE]";
+      });
+    })
+    .join("\n");
   PHONE_REGEX.lastIndex = 0;
 
   // 4. Redact standalone 7-to-12-digit university/national IDs (both ASCII & Arabic-Indic),
   // but NEVER numeric course codes on academic course-table rows.
   text = text
     .split("\n")
-    .map((line, lineIndex) => {
-      if (isAcademicCourseRowLine(line, lineIndex)) return line;
+    .map((line, lineIndex, arr) => {
+      if (isAcademicCourseRowLine(line, lineIndex, arr)) return line;
       return line.replace(STANDALONE_ID_REGEX, (match) => {
         // Do not redact decimal numbers or already-bracketed tokens
         const ascii = normalizeDigits(match);

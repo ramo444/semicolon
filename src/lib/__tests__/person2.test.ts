@@ -97,6 +97,33 @@ test("PII Firewall strips English/Arabic names, university IDs, emails, and phon
   assert.doesNotThrow(() => assertVisionHeaderRedacted(true));
 });
 
+test("PII firewall preserves numeric course codes in Arabic report rows and catches ID/phone leaks", () => {
+  const reportRows = [
+    "7704041118 معمارية الحاسوب 3 تدرس/هـ الثاني 2024",
+    "7706061098 مهارات الحاسوب / 3 معفى*** الأول 2022",
+    "7706061099 اللغة الإنجليزية / استدراكية مك 3 /معفى $$ الأول 2022",
+    "7702021201 الأخلاق المهنية 3 جيد جداً الثاني 2023",
+    "7705051207 معالجة الصور الرقمية 3",
+    "0701011101 شبكات الحاسوب 3 ب- الأول 2024",
+  ];
+  for (const row of reportRows) {
+    const r = redactPII(row);
+    assert.equal(r.redactedText, row);
+    assert.equal(r.pii_check_passed, true);
+  }
+
+  const phone = redactPII("٠٧٩١٢٣٤٥٦٧\nGPA: 3.00");
+  assert.ok(!phone.redactedText.includes("٠٧٩١٢٣٤٥٦٧"));
+  assert.ok(phone.redactedText.includes("[REDACTED_PHONE]"));
+  assert.equal(phone.pii_check_passed, true);
+  assert.equal(verifyNoPII("٠٧٩١٢٣٤٥٦٧").clean, false);
+
+  const sparseLines = ["GPA: 3.00", ...Array(11).fill("GPA: 3.00"), "202210456", "202210456 A"];
+  const lateIds = redactPII(sparseLines.join("\n"));
+  assert.ok(!lateIds.redactedText.includes("202210456"));
+  assert.equal(lateIds.pii_check_passed, true);
+});
+
 test("normalize.ts handles Arabic digits, Arabic grades, تدرس, unclear grades, and O/0 ambiguity", () => {
   assert.equal(normalizeDigits("٢.٨٣ - ١١٠/١٣٢"), "2.83 - 110/132");
   assert.equal(normalizeCourseCode("cs-١٠١"), "CS101");
@@ -109,6 +136,8 @@ test("normalize.ts handles Arabic digits, Arabic grades, تدرس, unclear grade
   assert.equal(normalizeGrade("???").unclear, true);
   assert.equal(normalizeGrade("???").grade, null);
   assert.equal(normalizeGrade("").unclear, true);
+  assert.equal(normalizeGrade("غير ناجح").grade !== "P", true);
+  assert.equal(normalizeGrade("ناجح").grade, "P");
 
   // O vs 0 trap: CSO101 must be flagged ambiguous (not auto-guessed!)
   const amb = detectCodeAmbiguity("CSO101", CATALOG);
@@ -160,6 +189,50 @@ test("GPA calculator applies Article 12 repeat policy and excludes IN_PROGRESS/W
   assert.equal(cmp.gpa_matches, false);
   assert.equal(cmp.credits_match, false);
   assert.equal(cmp.questions.length, 2);
+});
+
+test("GPA repeat policy counts only the latest attempt and orders Arabic term labels chronologically", () => {
+  const run = (courses: StudentCourseRecord[]) => calculateGpaAndCredits(courses, CATALOG);
+
+  // D then B: only B counts for GPA and completed/bucket credits (not double-counted).
+  const dThenB = run([
+    { code: "CS101", grade: "D", term: "2024-1", counts_in_gpa: true },
+    { code: "CS101", grade: "B", term: "2025-1", counts_in_gpa: true },
+  ]);
+  assert.equal(dThenB.gpa, 3.0);
+  assert.equal(dThenB.completed_credits, 3);
+  assert.equal(dThenB.bucket_credits.core, 3);
+  assert.equal(dThenB.courses[0].is_repeat, true);
+  assert.equal(dThenB.courses[1].is_repeat, false);
+
+  // B then F: latest F supersedes older pass, so completed credits are 0.
+  const bThenF = run([
+    { code: "CS101", grade: "B", term: "2024-1", counts_in_gpa: true },
+    { code: "CS101", grade: "F", term: "2025-1", counts_in_gpa: true },
+  ]);
+  assert.equal(bThenF.gpa, 0);
+  assert.equal(bThenF.completed_credits, 0);
+  assert.equal(bThenF.attempted_gpa_credits, 3);
+
+  // B then P: P earns completed credits only; old B is superseded and excluded from GPA.
+  const bThenP = run([
+    { code: "CS101", grade: "B", term: "2024-1", counts_in_gpa: true },
+    { code: "CS101", grade: "P", term: "2025-1", counts_in_gpa: false },
+  ]);
+  assert.equal(bThenP.completed_credits, 3);
+  assert.equal(bThenP.attempted_gpa_credits, 0);
+  assert.equal(bThenP.courses[0].is_repeat, true);
+  assert.equal(bThenP.courses[1].is_repeat, false);
+
+  // Arabic term labels: "الأول 2023" is later than "الثاني 2022" despite lexical order.
+  const arabicTerms = run([
+    { code: "CS101", grade: "B", term: "الثاني 2022", counts_in_gpa: true },
+    { code: "CS101", grade: "C", term: "الأول 2023", counts_in_gpa: true },
+  ]);
+  assert.equal(arabicTerms.gpa, 2.0);
+  assert.equal(arabicTerms.completed_credits, 3);
+  assert.equal(arabicTerms.courses[0].is_repeat, true);
+  assert.equal(arabicTerms.courses[1].is_repeat, false);
 });
 
 test("Parser detects prompt injection, dual-column Arabic report-sample, and ambiguities without confirming", () => {
@@ -231,6 +304,39 @@ test("Pure-TS PDF extractor reads FlateDecode stream cleanly", () => {
   assert.equal(parsed.plan.gpa, 3.0);
   assert.equal(parsed.plan.completed_credits, 3);
   assert.ok(!parsed.last_llm_payload.redacted_text_sent.includes("Hidden Person"));
+});
+
+test("Parser flags garbled attached grades, parses تدرس/هـ as F, and ignores Roman numerals in blank rows", () => {
+  // Blank English rows with Roman numerals/letters in the name must stay blank, not graded I/A.
+  const roman = parseStudyPlan({
+    studentId: "s1001",
+    catalog: CATALOG,
+    rawText: "CS101 Calculus I 3\nCS201 Physics A 3",
+    fileName: "blank.txt",
+  });
+  assert.equal(roman.plan.courses.length, 0);
+  assert.equal(roman.plan.unresolved_questions.length, 0);
+
+  // Attached illegible markers are questioned, never silently dropped as blank.
+  const garbled = parseStudyPlan({
+    studentId: "s1001",
+    catalog: CATALOG,
+    rawText: "CS101 مقدمة في البرمجة 3 ب***",
+    fileName: "garbled.txt",
+  });
+  assert.equal(garbled.plan.courses.length, 1);
+  assert.equal(garbled.plan.courses[0].unclear, true);
+  assert.ok(garbled.plan.unresolved_questions.some((q) => q.id.includes("unclear_grade")));
+
+  // Hybrid past-term status "تدرس/هـ" is a recorded failing attempt with its Arabic term.
+  const hybrid = parseStudyPlan({
+    studentId: "s1001",
+    catalog: CATALOG,
+    rawText: "CS101 مقدمة في البرمجة 3 تدرس/هـ الثاني 2024",
+    fileName: "hybrid.txt",
+  });
+  assert.equal(hybrid.plan.courses[0].grade, "F");
+  assert.equal(hybrid.plan.courses[0].term, "الثاني 2024");
 });
 
 test("Parser handles Arabic report layout: تدرس, معفى/ناجح (P), blank rows, and credits outside catalog", () => {

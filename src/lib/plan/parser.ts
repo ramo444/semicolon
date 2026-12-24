@@ -1127,20 +1127,31 @@ function extractGradeFromSegment(segment: string): string {
     return "هـ";
   }
 
-  // Explicit Arabic in-progress phrase
-  if (/(?:قيد\s+الدراس[ةه]|دراسة\s+حالية|تدرس|يدرس|مسجل[ةه]?|جاري)/i.test(cleaned)) {
+  // Explicit Arabic in-progress phrase (token boundaries so names like "TCP/IP" are not misread)
+  if (/(?:^|\s)(?:قيد\s+الدراس[ةه]|دراسة\s+حالية|تدرس|يدرس|مسجل[ةه]?|جاري)(?=\s|$)/i.test(cleaned)) {
     return "تدرس";
   }
 
   // Explicit English in-progress phrase
-  if (/\b(?:in[\s_\-]progress|ip|current|registered|taking)\b/i.test(cleaned)) {
+  if (/(?:^|\s)(?:in[\s_\-]progress|ip|current|registered|taking)(?=\s|$)/i.test(cleaned)) {
     return "IN_PROGRESS";
   }
 
-  // Explicit illegible marker
-  const unclearMatch = cleaned.match(/(?:^|\s)(\?+|\*+|unclear|illegible|غير\s+واضح|غير\s+مقروء|مبهم|#{2,}|n\/a)(?:\s|$)/i);
+  // Explicit illegible marker (including attached forms like "ب***", "A?", "ب؟", "???").
+  // Exemption tokens (معفى***) were already handled above.
+  const unclearMatch = cleaned.match(
+    /(?:^|\s)([^\s?*#؟]*[?*#؟]+[^\s]*)(?=\s|$)/i
+  );
   if (unclearMatch) {
     return unclearMatch[1];
+  }
+
+  // Garbled grade attached to a digit (e.g. "B1", "ب1") is unclear, never a blank row.
+  const malformedGrade = cleaned.match(
+    /(?:^|\s)((?:[A-Fa-f]|[أاإآبجدهرمغس])[+\-]?\d+)(?=\s|$)/
+  );
+  if (malformedGrade) {
+    return malformedGrade[1];
   }
 
   // Split tokens and scan from right/end for a valid grade token
@@ -1160,6 +1171,17 @@ function extractGradeFromSegment(segment: string): string {
 
     const norm = normalizeGrade(tok);
     if (!norm.unclear && norm.grade !== null) {
+      // A single Latin letter right before a trailing credit number with no name words after it
+      // is part of the course name (e.g. "CS101 Calculus I 3" / "Physics A 3"), not a grade.
+      const tokensAfter = tokens.slice(i + 1);
+      if (
+        /^[ABCDFWIP]$/i.test(tok) &&
+        tokensAfter.some((t) => /^[0-6]$/.test(t)) &&
+        tokensAfter.every((t) => /^\d+(?:\.\d+)?$/.test(t) || /^[()\[\]]+$/.test(t)) &&
+        tokens.slice(0, i).some((t) => /[A-Za-z\u0600-\u06FF]{2,}/.test(t))
+      ) {
+        continue;
+      }
       return tok;
     }
   }
@@ -1182,6 +1204,7 @@ function extractNameFromSegment(segment: string): string | undefined {
     .replace(/(?:تدرس\s*\/\s*[ههـ]|قيد\s+الدراس[ةه]|تدرس|يدرس|in[\s_\-]progress|ip|current|registered|taking)/gi, " ")
     .replace(/[\|;,]+/g, " ")
     .replace(/\$\$?/g, " ")
+    .replace(/\u0640+/g, "")
     .replace(/\s+/g, " ")
     .trim();
 
