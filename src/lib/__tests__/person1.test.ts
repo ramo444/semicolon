@@ -224,6 +224,84 @@ test("Rule engine enforces R1-R9 deterministically", () => {
   assert.equal(allowedCh.status, "READY");
 });
 
+test("Compliance with official guide Articles 3, 4, 5, 12, and 15", () => {
+  const guide = parseGuideMarkdown(SAMPLE_GUIDE_MD);
+  const sixCredits: Section[] = [
+    { id: "GEN101-1", course_code: "GEN101", section_no: "1", days: ["Sun"], start_min: 540, end_min: 600, room: "A1", seats: 5, offered: true },
+    { id: "ELC1-1", course_code: "ELC1", section_no: "1", days: ["Mon"], start_min: 540, end_min: 600, room: "A2", seats: 5, offered: true },
+  ];
+
+  // Article 3: graduating student with 6 credits remaining may register < 12
+  const gradRes = validateSchedule(
+    sixCredits,
+    { ...BASE_PLAN, completed_credits: 126, required_credits: 132, is_graduating: true },
+    SAMPLE_CATALOG,
+    guide
+  );
+  assert.equal(gradRes.ok, true);
+
+  // Article 4: summer term max 9 credits (12 rejected with Article 4 citation)
+  const twelveCredits: Section[] = [
+    ...sixCredits,
+    { id: "ELC2-1", course_code: "ELC2", section_no: "1", days: ["Tue"], start_min: 540, end_min: 600, room: "A3", seats: 5, offered: true },
+    { id: "TRN300-1", course_code: "TRN300", section_no: "1", days: [], start_min: null, end_min: null, room: "Field", seats: null, offered: true },
+  ];
+  const summerRes = validateSchedule(twelveCredits, BASE_PLAN, SAMPLE_CATALOG, guide, { term: "S" });
+  assert.equal(summerRes.ok, false);
+  assert.equal(summerRes.violations[0].code, "R4");
+  assert.equal(summerRes.violations[0].source?.article_no, 4);
+
+  // Article 5: auto-probation when GPA < 2.0 even if on_probation flag is false
+  const autoProbRes = validateSchedule(
+    [
+      ...twelveCredits,
+      { id: "CS201-1", course_code: "CS201", section_no: "1", days: ["Wed"], start_min: 540, end_min: 600, room: "A4", seats: 5, offered: true },
+    ],
+    { ...BASE_PLAN, gpa: 1.85, on_probation: false },
+    SAMPLE_CATALOG,
+    guide
+  );
+  const probViolation = autoProbRes.violations.find((v) => v.code === "R4");
+  assert.ok(probViolation);
+  assert.equal(probViolation.source?.article_no, 5);
+
+  // Article 12: latest attempt counts (D earlier, F later => NOT passed!)
+  const repeatFailPlan: PlanState = {
+    ...BASE_PLAN,
+    courses: [
+      { code: "CS101", grade: "B", counts_in_gpa: true },
+      { code: "CS102", grade: "D", term: "2025-1", counts_in_gpa: true },
+      { code: "CS102", grade: "F", term: "2025-2", counts_in_gpa: true },
+    ],
+  };
+  const cs201Blocked = checkCourseEligibility(
+    SAMPLE_CATALOG.find((c) => c.code === "CS201")!,
+    [{ id: "CS201-1", course_code: "CS201", section_no: "1", days: ["Wed"], start_min: 540, end_min: 600, room: "A4", seats: 5, offered: true }],
+    repeatFailPlan,
+    SAMPLE_CATALOG,
+    guide
+  );
+  assert.equal(cs201Blocked.status, "NOT_ALLOWED");
+  assert.equal(cs201Blocked.rule_code, "R1");
+
+  // Article 15: P grade counts as passed prerequisite and is NOT repeatable
+  const passGradePlan: PlanState = {
+    ...BASE_PLAN,
+    courses: [
+      { code: "CS101", grade: "P", counts_in_gpa: false },
+      { code: "CS102", grade: "P", counts_in_gpa: false },
+    ],
+  };
+  const cs201WithP = checkCourseEligibility(
+    SAMPLE_CATALOG.find((c) => c.code === "CS201")!,
+    [{ id: "CS201-1", course_code: "CS201", section_no: "1", days: ["Wed"], start_min: 540, end_min: 600, room: "A4", seats: 5, offered: true }],
+    passGradePlan,
+    SAMPLE_CATALOG,
+    guide
+  );
+  assert.equal(cs201WithP.status, "READY");
+});
+
 test("Auth enforces signed cookies and 401/403 server-side ownership", () => {
   const token = createSessionToken(DEMO_USERS.s1001);
   const verified = verifySessionToken(token);
